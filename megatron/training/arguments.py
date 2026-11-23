@@ -2875,6 +2875,15 @@ def _add_training_args(parser):
                        help='Offload optimizer state to CPU')
     group.add_argument('--optimizer-cuda-graph', action='store_true',
                        help='Enable CUDA graph for optimizer step')
+    group.add_argument(
+        "--optimizer-state-placeholder-device",
+        type=str,
+        default="cpu",
+        choices=["cpu", "cuda"],
+        help="Device for temporary empty distributed-optimizer state shards during loading. "
+        "CPU avoids device-memory overhead; CUDA uses the native current device. "
+        "This does not change persistent optimizer state placement.",
+    )
     group.add_argument('--optimizer-offload-fraction', type=float, default=1.0,
                           help='Ratio of optimizer state to offload to CPU')
     group.add_argument('--use-torch-optimizer-for-cpu-offload', action='store_true',

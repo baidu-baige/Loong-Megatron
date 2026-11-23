@@ -426,8 +426,16 @@ class OptimizerConfig:
     optimizer_cuda_graph: bool = False
     """If true, enables CUDA graph for optimizer step."""
 
+    optimizer_state_placeholder_device: str = "cpu"
+    """Device for temporary empty distributed-optimizer state shards during loading.
+    CPU avoids device-memory overhead. CUDA uses the native current-device allocation.
+    This does not control persistent optimizer state or optimizer computation."""
+
     def __post_init__(self):
         """Check the validity of the config."""
+
+        if self.optimizer_state_placeholder_device not in ("cpu", "cuda"):
+            raise ValueError("optimizer_state_placeholder_device must be 'cpu' or 'cuda'.")
 
         # The following condition is used to avoid repetition in distrib_optimizer.py.
         # This is because in distrib_optimizer.py, the process to handle parameters are
