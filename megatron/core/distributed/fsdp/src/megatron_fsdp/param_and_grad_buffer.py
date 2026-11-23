@@ -292,7 +292,7 @@ def build_data_parallel_buffer_index(
     ddp_config: DistributedDataParallelConfig,
     bucket_id: int = 0,
     chunk_size_factor: int = 1,
-) -> Tuple[List[tuple], BucketIndex, ShardBucketIndex]:
+) -> Tuple[Dict[int, TensorItemIndex], BucketIndex, ShardBucketIndex]:
     """
     Assuming that all input tensor elements contiguously compose a global
     buffer, give the index range of every tensor, the bucket in the buffer,
@@ -300,118 +300,153 @@ def build_data_parallel_buffer_index(
     buffer is only temporarily allocated, but is abstractly tracked via indices
     deduced from the number of raw parameters assigned to this buffer / bucket.
 
+    Align regular parameters to `chunk_size_factor` and fill their padding gaps
+    with smaller fragments. Pack leftover fragments into aligned slots.
+
     Args:
-        elements (List[torch.Size]): List of input tensor.
+        elements (List[torch.Size]): List of input tensor shapes.
         data_parallel_rank (int): Rank of the current process in the data parallel group.
         data_parallel_world_size (int): World size of the data parallel group.
+        is_data_distributed (bool): Whether the buffer is distributed across ranks.
+        ddp_config (DistributedDataParallelConfig): DDP and sharding configuration.
         bucket_id (int, optional): The id of the bucket. Defaults to 0.
+        chunk_size_factor (int): Alignment unit along the flattened buffer.
 
     Returns:
         Tuple[Dict[int, TensorItemIndex], BucketIndex, ShardBucketIndex]: The index
             range of every tensor, every bucket and every in bucket local buffer.
     """
 
-    def _pad_if_needed(data_index: int) -> int:
-        # Padded whenever any parameter class is sharded. Over-padding an unsharded
-        # buffer only costs a few elements, and this index is built before the
-        # buffer knows which parameter class it holds.
+    def _pad_if_needed(global_index: int) -> int:
+        """Optionally pad the buffer length for sharding alignment."""
         if not all_sharding_strategies_in(ddp_config, ["no_shard"]):
-            return _pad(data_index, data_parallel_world_size * chunk_size_factor)
-        return data_index
+            return _pad(global_index, data_parallel_world_size * chunk_size_factor)
+        return global_index
 
-    def add_item(item_id, item, offset, item_index_map):
-        # The item index map contains information on where each parameter item will
-        # be stored in the tensor data buffer in a bucket.
-        item_index_map[item_id] = TensorItemIndex(
-            # Global data index of the starting idx of this parameter
-            # = running global data index + updated bucket size - the parameter size.
+    def add_item(
+        param_id: int, shape: torch.Size, offset: int, item_index_map: Dict[int, TensorItemIndex]
+    ) -> None:
+        """Register a single parameter’s index information in the global buffer."""
+        item_index_map[param_id] = TensorItemIndex(
+            # Global flat buffer offset of this parameter.
             global_data_index=offset,
-            # Number of tensor elements in the parameter.
-            size=item.numel(),
-            # Index of the parameter to be buffered in the list of parameter shapes.
-            item_id=item_id,
-            # ID of the bucket that this parameter belongs to.
+            # Number of elements in the parameter tensor.
+            size=shape.numel(),
+            # Index of this parameter in the original `elements` list.
+            item_id=param_id,
+            # Bucket this parameter belongs to.
             bucket_id=bucket_id,
-            # Shape of the parameter.
-            shape=item,
+            # Original tensor shape.
+            shape=shape,
         )
 
-    fragment_items = []
-    regular_items = []
-    for item_id, item in enumerate(elements):
-        if item.numel() < chunk_size_factor:
-            fragment_items.append((item_id, item))
+    # Separate “regular” items (at least one full alignment unit) from small fragments.
+    fragment_params: List[Tuple[int, torch.Size]] = []
+    regular_params: List[Tuple[int, torch.Size]] = []
+
+    for param_id, shape in enumerate(elements):
+        if shape.numel() < chunk_size_factor:
+            fragment_params.append((param_id, shape))
         else:
-            item[1:].numel()
-            regular_items.append((item_id, item))
+            regular_params.append((param_id, shape))
 
-    # Sort the fragments so that items with larger sizes come first.
-    # When filling the remaining space, prioritize placing the larger fragments first.
-    sorted(fragment_items, key=lambda id_item: -id_item[1].numel())
+    # Sort fragments so larger ones are placed first when filling gaps.
+    fragment_params.sort(key=lambda pair: -pair[1].numel())
 
-    # For all bucket parameters, add information on the parameter to the item index map,
-    # and add the size of the parameter to the bucket.
-    item_index_map = {}
-    data_index = 0
-    while len(regular_items) > 0:
-        item_id, item = regular_items.pop(0)
-        add_item(item_id, item, data_index, item_index_map)
-        if item.numel() % chunk_size_factor == 0:
-            data_index += item.numel()
+    item_index_map: Dict[int, TensorItemIndex] = {}
+    global_data_index = 0
+
+    # First pass: place regular parameters and fill their padding with fragments.
+    while regular_params:
+        param_id, shape = regular_params.pop(0)
+        numel = shape.numel()
+
+        # Place the main body of the parameter.
+        add_item(param_id, shape, global_data_index, item_index_map)
+
+        # If perfectly aligned, just advance.
+        if numel % chunk_size_factor == 0:
+            global_data_index += numel
             continue
 
-        gap_offset = data_index + item.numel()
-        data_index += (item.numel() // chunk_size_factor + 1) * chunk_size_factor
-        remain = item.numel() % chunk_size_factor
-        space = chunk_size_factor - remain
-        found_rhs = False
-        for id_rhs in regular_items[:]:
-            rhs_id, rhs = id_rhs
-            if rhs.numel() % chunk_size_factor == 0:
+        # Otherwise, this parameter creates a partial “grid” at the tail.
+        gap_offset = global_data_index + numel
+        full_aligned_size = (numel // chunk_size_factor + 1) * chunk_size_factor
+        global_data_index += full_aligned_size
+
+        remainder = numel % chunk_size_factor
+        remaining_space = chunk_size_factor - remainder
+
+        # Fill any remaining space in this grid with fragment parameters.
+        for frag in list(fragment_params):
+            frag_id, frag_shape = frag
+            frag_numel = frag_shape.numel()
+            if frag_numel > remaining_space:
                 continue
-            rhs_remain = rhs.numel() % chunk_size_factor
-            if remain + rhs_remain <= chunk_size_factor:
-                found_rhs = True
-                regular_items.remove(id_rhs)
-                break
+            add_item(frag_id, frag_shape, gap_offset, item_index_map)
+            remaining_space -= frag_numel
+            gap_offset += frag_numel
+            fragment_params.remove(frag)
 
-        # If a item is found to have remnants, then the remnants of the two
-        # items are placed in one "grid".
-        if found_rhs:
-            add_item(rhs_id, rhs, data_index - rhs_remain, item_index_map)
-            space -= rhs_remain
-            data_index += rhs.numel() // chunk_size_factor * chunk_size_factor
+    # Helper to bin-pack leftover fragments into grids of size `chunk_size_factor`.
+    def pack_fragments(
+        fragments: List[Tuple[int, torch.Size]], capacity: int
+    ) -> List[List[Tuple[int, torch.Size]]]:
+        """
+        Pack remaining fragment parameters into fixed-capacity slots.
 
-        # Try adding the fragments into the gaps
-        for id_frag in fragment_items[:]:
-            frag_id, frag = id_frag
-            if frag.numel() > space:
-                continue
-            add_item(frag_id, frag, gap_offset, item_index_map)
-            space -= frag.numel()
-            gap_offset += frag.numel()
-            fragment_items.remove(id_frag)
+        Each slot corresponds to one alignment grid of size `capacity`
+        (equal to `chunk_size_factor`). A slot contains a list of
+        (param_id, shape) pairs whose total numel does not exceed `capacity`.
+        """
+        # Largest fragments first improves packing efficiency.
+        sorted_frags = sorted(fragments, key=lambda pair: -pair[1].numel())
 
-    for frag_id, frag in fragment_items:
-        add_item(frag_id, frag, data_index, item_index_map)
-        data_index += frag.numel()
+        slots: List[List[Tuple[int, torch.Size]]] = []
 
-    # Bucket index contains information on what tensor items are in this bucket.
+        for param in sorted_frags:
+            param_id, shape = param
+            param_size = shape.numel()
+            placed = False
+
+            for slot in slots:
+                used = sum(p[1].numel() for p in slot)
+                if used + param_size <= capacity:
+                    slot.append(param)
+                    placed = True
+                    break
+
+            if not placed:
+                slots.append([param])
+
+        return slots
+
+    # Second pass: any fragments that were not used to fill gaps get their own grids.
+    if fragment_params:
+        fragment_slots = pack_fragments(fragment_params, chunk_size_factor)
+        for slot in fragment_slots:
+            offset_within_grid = 0
+            for param_id, shape in slot:
+                add_item(param_id, shape, global_data_index + offset_within_grid, item_index_map)
+                offset_within_grid += shape.numel()
+            global_data_index += chunk_size_factor
+
+    # Build bucket-level index.
     bucket_index = BucketIndex(
         bucket_id=bucket_id,
         global_data_index=0,
-        size=_pad_if_needed(data_index),
+        size=_pad_if_needed(global_data_index),
         items=list(item_index_map.values()),
     )
 
-    # Sharded bucket index contains local bucket shard information.
+    # Build sharded bucket index for this DP rank.
     shard_bucket_index = _get_dp_buffer_shard_bucket_index(
-        bucket_index, is_data_distributed, data_parallel_world_size, data_parallel_rank
+        bucket_index=bucket_index,
+        is_data_distributed=is_data_distributed,
+        data_parallel_world_size=data_parallel_world_size,
+        data_parallel_rank=data_parallel_rank,
     )
 
-    # Return the tensor item index map in the buffer,
-    # the bucket index with information on what items this bucket contains,
-    # and the sharded bucket index.
     return item_index_map, bucket_index, shard_bucket_index
 
 
@@ -4679,10 +4714,15 @@ class AllGatherPipeline:
         prefetch_order: PrefetchOrder,
         suggested_prefetch_size: Optional[int],
         double_buffer_units: set,
+        bwd: bool = False,
     ) -> List[int]:
         """Extend a bucket list using the communication-size heuristic."""
         parameter_groups = self.buffer.parameter_groups
         result = list(bucket_ids)
+
+        def buffer_size(bucket_id):
+            weight_buffer = self.get_fsdp_buffer(bucket_id, bwd=bwd)
+            return 0 if weight_buffer is None else weight_buffer.bucket_index.size
 
         def next_bucket_id():
             if prefetch_order == PrefetchOrder.FORWARD_PASS_ORDER:
@@ -4705,18 +4745,12 @@ class AllGatherPipeline:
             suggested_prefetch_size = 500_000_000
 
         base_all_gather_size = sum(
-            parameter_groups[bucket_id].model_weight_buffer.bucket_index.size
-            for bucket_id in result
+            buffer_size(bucket_id) for bucket_id in result
         )
         bucket_id = next_bucket_id()
         while bucket_id is not None:
-            prefetched_size = (
-                sum(
-                    parameter_groups[result_bucket_id].model_weight_buffer.bucket_index.size
-                    for result_bucket_id in result
-                )
-                - base_all_gather_size
-            )
+            prefetched_size = sum(buffer_size(result_bucket_id) for result_bucket_id in result)
+            prefetched_size -= base_all_gather_size
             if prefetched_size >= suggested_prefetch_size:
                 break
 
@@ -4731,6 +4765,16 @@ class AllGatherPipeline:
             bucket_id = next_bucket_id()
 
         return result
+
+    def _filter_buckets_with_weight_buffers(self, bucket_ids: List[int], bwd: bool) -> List[int]:
+        """Drop released weight buffers and mark their buckets empty."""
+        available_bucket_ids = []
+        for bucket_id in bucket_ids:
+            if self.get_fsdp_buffer(bucket_id, bwd=bwd) is None:
+                self.bucket_status[self.get_bucket_key(bucket_id, bwd)] = BucketStatus.EMPTY
+                continue
+            available_bucket_ids.append(bucket_id)
+        return available_bucket_ids
 
     def _group_buckets(self, bucket_ids: List[int]) -> Dict[int, List[int]]:
         """Group selected buckets by their coalesced collective group."""
@@ -4818,6 +4862,10 @@ class AllGatherPipeline:
 
         ag_buckets = [self.buffer.param_to_param_group[item] for item in params]
         ag_buckets = list(sorted(set(ag_buckets)))  # Sort in order of unique bucket ID.
+        ag_buckets = self._filter_buckets_with_weight_buffers(ag_buckets, bwd)
+        if len(ag_buckets) == 0:
+            return
+
         parameter_groups = self.buffer.parameter_groups
         double_buf_units = set()
         if self.buffer.ddp_config.fsdp_double_buffer:
@@ -4858,13 +4906,21 @@ class AllGatherPipeline:
 
         if should_prefetch:
             ag_buckets = self._extend_by_prefetch_size(
-                ag_buckets, prefetch_order, suggested_AG_prefetch_size, double_buf_units
+                ag_buckets,
+                prefetch_order,
+                suggested_AG_prefetch_size,
+                double_buf_units,
+                bwd,
             )
+            ag_buckets = self._filter_buckets_with_weight_buffers(ag_buckets, bwd)
+            if len(ag_buckets) == 0:
+                return
 
         if pipeline_hfsdp_gathers and outer_fsdp_group_param_gather:
             outer_ag_buckets = self._extend_by_fsdp_units(
                 ag_buckets, prefetch_order, 1 if should_prefetch else 0
             )
+            outer_ag_buckets = self._filter_buckets_with_weight_buffers(outer_ag_buckets, bwd)
 
         if outer_ag_buckets:
             self._launch_outer_prefetches(outer_ag_buckets, bwd)
@@ -4877,12 +4933,14 @@ class AllGatherPipeline:
             if self.bucket_status[self.get_bucket_key(bucket_id, bwd)]
             in (BucketStatus.EMPTY, BucketStatus.PRESERVED)
         ]
+        ag_buckets = self._filter_buckets_with_weight_buffers(ag_buckets, bwd)
         if len(ag_buckets) == 0:
             return
 
         # Divide buckets into aggregate groups. We need to reconstruct the bucket groups
         # because the all-gather parameter groups may be a subset of the buckets.
         bucket_group_to_buckets = self._group_buckets(ag_buckets)
+        all_gathered_buckets = []
 
         # Coalesce all-gather operations for all buckets in the same data-parallel-group
         for _, buckets in bucket_group_to_buckets.items():
@@ -4905,7 +4963,8 @@ class AllGatherPipeline:
 
             # Coalesce the asynchronous NCCL operations in this context.
             all_gather_stream.wait_stream(torch.cuda.current_stream())
-            dp_group = self.get_fsdp_buffer(buckets[0]).data_parallel_group
+            dp_group = self.get_fsdp_buffer(buckets[0], bwd=bwd).data_parallel_group
+            gathered_buckets = []
             with torch.cuda.stream(all_gather_stream):
                 with _coalescing_manager(
                     dp_group, async_ops=async_param_gather
@@ -4914,19 +4973,22 @@ class AllGatherPipeline:
                         # All-gather the module weights from each FSDP buffer shard
                         # into an allocated bucket containing unsharded weights.
                         self.async_bucket_gather(bucket_id, bwd)
+                        if self.get_bucket_key(bucket_id, bwd) in self.param_gather_event_map:
+                            gathered_buckets.append(bucket_id)
 
             # Replace the parameter all-gather event with coalescing event.
-            for bucket_id in buckets:
+            for bucket_id in gathered_buckets:
                 bucket_key = self.get_bucket_key(bucket_id, bwd)
                 _, mark_bucket_ready_to_use = self.param_gather_event_map[bucket_key]
                 self.param_gather_event_map[bucket_key] = (
                     coalescing_event,
                     mark_bucket_ready_to_use,
                 )
+            all_gathered_buckets.extend(gathered_buckets)
 
         # Wait for all-gather to finish
         if not async_param_gather:
-            for bucket_id in buckets:
+            for bucket_id in all_gathered_buckets:
                 self.wait_bucket_ready(bucket_id, bwd)
 
     def wait_bucket_ready(self, bucket_id, bwd, empty_ok=False):
@@ -5000,6 +5062,10 @@ class AllGatherPipeline:
         else:
             buf = self.buffer.parameter_groups[bucket_id].model_weight_buffer
 
+        if buf is None:
+            self.bucket_status[bucket_key] = BucketStatus.EMPTY
+            return
+
         buf.free_bucket_storage()
         self.bucket_status[bucket_key] = BucketStatus.EMPTY
 
@@ -5045,6 +5111,9 @@ class AllGatherPipeline:
         # Retrieve the buffer associated with the DP-Shard PG
         # that backs the model compute weights.
         wbuf = self.get_fsdp_buffer(bucket_id, bwd)
+        if wbuf is None:
+            self.bucket_status[bucket_key] = BucketStatus.EMPTY
+            return
 
         # Lazy release the unused buckets.
         self.recycle_unused_buckets()
