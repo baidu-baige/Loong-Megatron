@@ -486,6 +486,44 @@ def mark_keep_in_fp32(tensor: torch.Tensor) -> torch.Tensor:
     return tensor
 
 
+def apply_fp32_param_patterns(
+    module: torch.nn.Module, patterns: Optional[list[str] | tuple[str, ...] | str]
+) -> torch.nn.Module:
+    """Keep matching parameters and buffers in FP32 before model-precision conversion.
+
+    This mirrors the legacy ``use_fp32_dtype_for_param_pattern`` behavior: matching
+    names are promoted in place and marked so ``Float16Module`` does not cast them
+    to FP16/BF16. Legacy selectors also match their native module names, including
+    normalization parameters inside fused MLA projections.
+    """
+    if not patterns:
+        return module
+    if isinstance(patterns, str):
+        patterns = [patterns]
+
+    aliases = {
+        "attn_hc": ("self_attention_hyper_connection",),
+        "ffn_hc": ("mlp_hyper_connection",),
+        "sinks": ("attn_sink",),
+        "position_bias": ("compressor.ape",),
+        "e_score_correction_bias": ("expert_bias",),
+        "q_a_norm": ("q_layernorm", "linear_q_up_proj.layer_norm_", "linear_q_proj.layer_norm_"),
+        "kv_norm": ("kv_layernorm", "linear_kv_up_proj.layer_norm_"),
+        "post_attention_layernorm": ("pre_mlp_layernorm", "mlp.linear_fc1.layer_norm_"),
+    }
+    patterns = [name for pattern in patterns for name in (pattern, *aliases.get(pattern, ()))]
+
+    for name, param in module.named_parameters():
+        if any(pattern in name for pattern in patterns):
+            param.data = param.data.to(dtype=torch.float32)
+            mark_keep_in_fp32(param)
+    for name, buffer in module.named_buffers():
+        if any(pattern in name for pattern in patterns):
+            buffer.data = buffer.data.to(dtype=torch.float32)
+            mark_keep_in_fp32(buffer)
+    return module
+
+
 def convert_module_to_dtype_except_fp32_marked(
     module: torch.nn.Module, dtype: torch.dtype
 ) -> torch.nn.Module:
@@ -501,7 +539,11 @@ def convert_module_to_dtype_except_fp32_marked(
     return module._apply(
         lambda tensor: (
             tensor.to(dtype)
-            if tensor.is_floating_point() and not getattr(tensor, 'keep_in_fp32', False)
+            if tensor.is_floating_point()
+            and not (
+                getattr(tensor, 'keep_in_fp32', False)
+                or getattr(tensor, '_keep_in_float32', False)
+            )
             else tensor
         )
     )
