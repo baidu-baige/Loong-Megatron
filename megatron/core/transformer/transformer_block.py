@@ -705,6 +705,12 @@ class TransformerBlock(GraphableMegatronModule, MegatronModule):
                 )
 
             if (native_recompute or recompute_for_chunkpipe) and self.training:
+                if self.config.fine_grained_activation_offloading:
+                    raise ValueError(
+                        "Fine-grained activation offloading is not supported with full-layer "
+                        "recomputation; the recompute closure does not preserve the offload "
+                        "last-layer marker."
+                    )
                 checkpointed_result = checkpointed_forward(
                     self,
                     hidden_states=hidden_states,

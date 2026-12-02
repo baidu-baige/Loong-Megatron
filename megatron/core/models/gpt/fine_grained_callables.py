@@ -76,6 +76,16 @@ def build_transformer_layer_callables(layer: TransformerLayer):
           (keys: "pre_dispatch_computation", "mlp").
     """
 
+    if (
+        layer.config.experimental_attention_variant == "dsa"
+        and (layer.config.dsa_indexer_topk_freq or 1) > 1
+    ):
+        raise NotImplementedError(
+            "DSA index sharing requires a block-scoped per-forward carrier, which the "
+            "fine-grained schedule does not provide. Disable the fine-grained schedule "
+            "or set dsa_indexer_topk_freq=1."
+        )
+
     is_moe = isinstance(layer.mlp, MoELayer)
     enable_deepep = (
         layer.config.moe_token_dispatcher_type == "flex"
@@ -308,7 +318,11 @@ def build_transformer_layer_callables(layer: TransformerLayer):
 
         # Detach here for mlp_bda residual connection
         node.layer_state.residual = node.detach(hidden_states)
-        if layer.mlp.use_shared_expert and not layer.mlp.shared_expert_overlap:
+        if (
+            layer.mlp.use_shared_expert
+            and not layer.mlp.shared_expert_overlap
+            and shared_expert_output is not None
+        ):
             # Detach here for shared expert connection in moe_combine
             node.layer_state.shared_expert_output = node.detach(shared_expert_output)
 

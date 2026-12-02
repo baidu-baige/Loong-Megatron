@@ -1,10 +1,22 @@
 """Plan MoE token offloading from overloaded home experts to spare experts."""
 
+from __future__ import annotations
+
 from typing import Literal, Union
 
 import torch
-import triton
-import triton.language as tl
+
+try:
+    import triton
+    import triton.language as tl
+
+    _triton_jit = triton.jit
+except ImportError:
+    triton = None
+    tl = None
+
+    def _triton_jit(fn):
+        return fn
 
 # ---------------------------------------------------------------------------
 # Cache for static tensors in gen_assignment_sinkhorn.
@@ -63,7 +75,7 @@ def _get_sinkhorn_statics(device, R: int, E: int, hpr: int,
     return cache
 
 
-@triton.jit
+@_triton_jit
 def approx_bin_packing_kernel(
     count_spillover_remaining_ptr,
     capacity_spare_sorted_ptr,
@@ -667,7 +679,7 @@ def auction_allocation(
     return alloc, supply   # supply = remaining (not offloaded) tokens
 
 
-@triton.jit
+@_triton_jit
 def reroute_tokens_w_permute_map_kernel(
     indices_token_sorted_ptr,
     idx_expert_for_offload_ptr,

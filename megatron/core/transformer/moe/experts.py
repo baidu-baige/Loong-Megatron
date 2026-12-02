@@ -1459,10 +1459,13 @@ class TEGroupedMLP(MegatronModule):
                 module, f'{name}.', sharded_offsets, metadata, tp_group=self.tp_group
             )
             if name == 'linear_fc1' and self.config.gated_linear_unit:
-                num_global_experts = self.ep_group.size() * self.num_local_experts
-                local_expert_indices_offset = self.ep_group.rank() * self.num_local_experts
+                num_checkpoint_experts = getattr(
+                    self, 'num_home_experts', self.num_local_experts
+                )
+                num_global_experts = self.ep_group.size() * num_checkpoint_experts
+                local_expert_indices_offset = self.ep_group.rank() * num_checkpoint_experts
                 ep_axis = len(sharded_offsets)
-                for i in range(self.num_local_experts):
+                for i in range(num_checkpoint_experts):
                     if singleton_local_shards:
                         new_sharded_offsets = sharded_offsets
                     else:

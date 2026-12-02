@@ -2992,7 +2992,7 @@ if HAVE_TE and is_te_min_version("1.9.0.dev0"):
             """Forward."""
             # ECHO replaces echo expert weights each micro-batch, so the FP8 parameter
             # transpose cache must not be reused.
-            if self.config.moe_enable_echo:
+            if getattr(self, "is_echo_experts", False):
                 _is_first_microbatch = None
             else:
                 _is_first_microbatch = _resolve_is_first_microbatch(self)
@@ -3000,7 +3000,7 @@ if HAVE_TE and is_te_min_version("1.9.0.dev0"):
 
             with quant_context:
                 out = super().forward(x, m_splits, is_first_microbatch=_is_first_microbatch)
-            if not self.config.moe_enable_echo:
+            if not getattr(self, "is_echo_experts", False):
                 self.is_first_microbatch = False
 
             # TE only returns a tuple when return_bias is True, otherwise
@@ -3088,9 +3088,7 @@ if HAVE_TE and is_te_min_version("1.9.0.dev0"):
             sharded_state_dict = {}
             full_state_dict = self.state_dict(prefix="", keep_vars=True)
             grouped_split_cache = {}
-            num_gemms = self.num_gemms
-            if self.config.moe_enable_echo:
-                num_gemms = self.config.num_moe_experts // get_pg_size(self._pg_collection.ep)
+            num_gemms = getattr(self, "num_home_gemms", self.num_gemms)
 
             def get_gemm_tensor(param_name: str, gemm_idx: int) -> torch.Tensor:
                 indexed_name = f"{param_name}{gemm_idx}"

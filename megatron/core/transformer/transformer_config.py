@@ -2359,6 +2359,11 @@ class TransformerConfig(ModelParallelConfig):
                 )
 
         if self.moe_enable_echo:
+            if self.add_bias_linear:
+                raise ValueError(
+                    "moe_enable_echo requires add_bias_linear=False because echo expert "
+                    "biases are not dispatched with the expert weights."
+                )
             if not self.gradient_accumulation_fusion:
                 raise ValueError("moe_enable_echo requires gradient_accumulation_fusion.")
             if self.moe_num_echo_experts is None:
@@ -2580,6 +2585,12 @@ class TransformerConfig(ModelParallelConfig):
             raise ValueError(
                 "CPU offloading does not work when activation recomputation is enabled"
             )
+        if self.fine_grained_activation_offloading and self.recompute_granularity == "full":
+            raise ValueError(
+                "Fine-grained activation offloading is not supported with full-layer "
+                "recomputation; the recompute closure does not preserve the offload "
+                "last-layer marker."
+            )
 
         if self.custom_pipeline_recompute_layers is not None:
             if self.recompute_granularity != "full":
@@ -2594,6 +2605,15 @@ class TransformerConfig(ModelParallelConfig):
                     "custom_pipeline_recompute_layers must contain one value per physical "
                     f"pipeline stage: {len(self.custom_pipeline_recompute_layers)} != "
                     f"{self.pipeline_model_parallel_size}."
+                )
+            if any(value < 0 for value in self.custom_pipeline_recompute_layers):
+                raise ValueError("custom_pipeline_recompute_layers values must be nonnegative.")
+            if self.recompute_method == "uniform" and any(
+                value == 0 for value in self.custom_pipeline_recompute_layers
+            ):
+                raise ValueError(
+                    "custom_pipeline_recompute_layers values must be positive with "
+                    "uniform recomputation."
                 )
 
         if self.recompute_granularity is not None:

@@ -548,6 +548,17 @@ class HybridStack(MegatronModule):
         if manager is not None and is_block_end:
             manager.discard_all_outputs_and_register_unified_recompute(hidden_states)
 
+    def update_config(self, chunkpipe_forward: bool, chunk_microbatch: int) -> None:
+        """Propagate ChunkPipe microbatch state to this stack and its layers."""
+        for config in [self.config] + [
+            layer.config for layer in self.layers if getattr(layer, "config", None) is not None
+        ]:
+            config.chunkpipe_forward = chunkpipe_forward
+            if chunkpipe_forward:
+                config.chunkpipe_forward_microbatch = chunk_microbatch
+            else:
+                config.chunkpipe_backward_microbatch = chunk_microbatch
+
     def forward(
         self,
         hidden_states: Union[Tensor, WrappedTensor],

@@ -935,11 +935,23 @@ def topk_routing_with_score_function(
             if precomputed_indices is not None:
                 top_indices = precomputed_indices
                 probs = torch.gather(scores, dim=1, index=top_indices)
+            elif expert_bias is not None:
+                routing_scores = scores + expert_bias.float()
+                probs, top_indices = compute_topk(
+                    routing_scores, topk, num_groups, group_topk
+                )
+                probs = torch.gather(scores, dim=1, index=top_indices)
             else:
                 probs, top_indices = compute_topk(scores, topk, num_groups, group_topk)
         else:
             if precomputed_indices is not None:
                 top_indices = precomputed_indices
+                scores = torch.gather(logits, dim=1, index=top_indices)
+            elif expert_bias is not None:
+                routing_scores = logits.float() + expert_bias.float()
+                _, top_indices = compute_topk(
+                    routing_scores, topk, num_groups, group_topk
+                )
                 scores = torch.gather(logits, dim=1, index=top_indices)
             else:
                 scores, top_indices = compute_topk(logits, topk, num_groups, group_topk)

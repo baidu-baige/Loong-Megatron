@@ -449,6 +449,12 @@ class MoELayer(BaseMoELayer):
             )
             self.home_expert_indices = list(range(self.num_home_experts))
             self.experts.free_expert_parameters(self.echo_expert_indices)
+            self.experts.is_echo_experts = True
+            self.experts.num_home_experts = self.num_home_experts
+            self.experts.linear_fc1.is_echo_experts = True
+            self.experts.linear_fc2.is_echo_experts = True
+            self.experts.linear_fc1.num_home_gemms = self.num_home_experts
+            self.experts.linear_fc2.num_home_gemms = self.num_home_experts
         else:
             self.experts = self.submodules.experts(
                 self.num_local_experts,
@@ -911,7 +917,7 @@ class MoELayer(BaseMoELayer):
             return preprocess()
 
         with torch.cuda.stream(dispatch_stream):
-            dispatch_stream.wait_stream(torch.cuda.current_stream())
+            dispatch_stream.wait_stream(torch.cuda.default_stream())
             return preprocess()
 
     def _prepare_echo_expert_dispatch(self, expert_offloading_map: torch.Tensor):
