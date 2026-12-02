@@ -217,10 +217,7 @@ class HybridDeviceOptimizer(torch.optim.Optimizer):
                 fp32_param.grad = None
                 fp32_param.requires_grad = False
 
-    def _set_sub_optimizer_grads(self):
-        self._set_gpu_fp32_grads()
-
-        # Sync the grads from GPU to CPU.
+    def _copy_grads_to_cpu(self):
         for optimizer in self.cpu_optimizers:
             for param in _param_generator(optimizer):
                 gpu_param = self.cpu_copys_map_gpu_param[param]
@@ -402,36 +399,26 @@ class HybridDeviceOptimizer(torch.optim.Optimizer):
                 optimizer.register_step_post_hook(fp32_param_copy_back_gpu_hook_closure())
 
     def step(self, closure=None):
-        """
-        Override the step method to perform the following operations:
-            1. Sync the HDO param_groups to sub-optimizers.
-            2. Sync the grads from GPU to CPU.
-            3. Step the sub-optimizers.
-            4. Sync the sub-optimizers state to HDO.
-        """
+        """Run one optimization step for GPU-resident and CPU-offloaded parameters."""
         # Sync param_groups to sub-optimizers before each step to make sure
         # the lr, wd, etc. are up-to-date.
         self._sync_hdo_param_groups_to_sub_optimizers()
 
-        if self.grad_streaming:
+        if not self.grad_streaming:
             self._d2h_stream.wait_stream(torch.cuda.current_stream())
             with torch.cuda.stream(self._d2h_stream):
-                self._set_gpu_fp32_grads()
-            if self.gpu_optimizer:
-                self.gpu_optimizer.step(closure)
+                self._copy_grads_to_cpu()
+
+        self._set_gpu_fp32_grads()
+        if self.gpu_optimizer:
+            self.gpu_optimizer.step(closure)
+
+        if self.grad_streaming:
             self._streamed_cpu_steps(closure)
             if hasattr(self, "_writeback_fp8_cpu_offload_masters"):
                 self._writeback_fp8_cpu_offload_masters()
             self._sync_sub_optimizers_state_to_hdo()
             return
-
-        self._d2h_stream.wait_stream(torch.cuda.current_stream())
-        with torch.cuda.stream(self._d2h_stream):
-            self._set_sub_optimizer_grads()
-
-        # Step the sub-optimizers.
-        if self.gpu_optimizer:
-            self.gpu_optimizer.step(closure)
 
         for cpu_optimizer in self.cpu_optimizers:
             d2h_event = self._cpu_optimizer_map_data_event.pop(cpu_optimizer, None)
@@ -595,26 +582,27 @@ class HybridDeviceOptimizer(torch.optim.Optimizer):
             for param in group["params"]:
                 orig_param = param
                 cpu_copy = False
+                pin_cpu_copy = False
                 if get_fp8_cpu_offload_proxy_info(param) is not None:
                     param = self._build_fp8_cpu_offload_master_param_shard(param)
                     offload_params_numel += param.numel()
                     cpu_copy = True
                 elif offload_params_numel < offload_threshold and param.is_cuda:
+                    dtype = torch.float32 if self.param_update_in_fp32 else param.dtype
                     arena_view = self._rebuild_arena_master_view(orig_param, param)
-                    if arena_view is not None:
+                    if arena_view is not None and arena_view.dtype == dtype:
                         arena_view.copy_(param.detach())
                         param = arena_view
                     else:
                         param = param.detach().clone().cpu()
-                        if not self.contiguous_state:
-                            param = param.pin_memory()
+                        pin_cpu_copy = self.pin_cpu_params
                     offload_params_numel += param.numel()
                     cpu_copy = True
+                if self.param_update_in_fp32 and param.dtype != torch.float32:
+                    param = param.detach().clone().float()
+                if pin_cpu_copy:
+                    param = param.pin_memory()
                 if self.param_update_in_fp32:
-                    if param.dtype != torch.float32:
-                        param = param.detach().clone().float()
-                        if cpu_copy and self.pin_cpu_params and not self.contiguous_state:
-                            param = param.pin_memory()
                     param_to_fp32_param[orig_param] = param
 
                 if cpu_copy:
@@ -947,6 +935,7 @@ class HybridDeviceOptimizer(torch.optim.Optimizer):
                 param.grad = torch.randn_like(param)
             optimizer.step()
             optimizer.zero_grad(set_to_none=True)
+        self._sync_sub_optimizers_state_to_hdo()
         self.zero_grad()
 
     @property

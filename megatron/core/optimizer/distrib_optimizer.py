@@ -1089,7 +1089,7 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
                     assert len(steps) == 1, f"steps: {optimizer.state}"
                     step = steps[0]
                     break
-                elif self.config.use_deepspeed_cpu_adam:
+                elif type(optimizer).__name__ == "DeepSpeedCPUAdam":
                     if len(optimizer.state) == 0:
                         continue
                     steps = list(set([s["step"] for s in optimizer.state.values()]))
