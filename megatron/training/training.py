@@ -3058,10 +3058,10 @@ def setup_model_and_optimizer(
             model_config_source = (
                 unwrapped_model[0] if isinstance(unwrapped_model, list) else unwrapped_model
             )
-            model_config = get_model_config(model_config_source)
+            mup_model_config = get_model_config(model_config_source)
             mup_overrides = get_mup_config_overrides(
                 config=config,
-                mup_width_mult=model_config.mup_width_mult,
+                mup_width_mult=mup_model_config.mup_width_mult,
                 optimizer_type=config.optimizer,
             )
             if mup_overrides:
@@ -3269,7 +3269,12 @@ def dummy_train_step(data_iterator):
                 cp_size=args.context_parallel_size,
                 tp_rank=tp_rank,
                 micro_batch_size=args.micro_batch_size,
-                seq_length=args.seq_length,
+                seq_length=(
+            args.chunksize
+            if getattr(args, "enable_chunkpipe", False)
+            and not getattr(args, "chunkpipe_variable_chunk", False)
+            else args.seq_length
+        ),
                 mtp_on_this_rank=False,
                 pipeline_model_parallel_size=args.pipeline_model_parallel_size,
                 is_pipeline_first_stage=mpu.is_pipeline_first_stage(),
@@ -5896,12 +5901,18 @@ def evaluate(
         if non_loss_data_func is not None:
             collected_non_loss_data = non_loss_data_func(model)
         elif process_non_loss_data_func is not None and is_last_rank():
+            non_loss_eval_num_microbatches = _evaluation_num_microbatches(
+                args, eval_num_microbatches
+            )
+            non_loss_eval_seq_length = args.seq_length
+            if getattr(args, "enable_chunkpipe", False):
+                non_loss_eval_seq_length = args.max_chunk_size or args.chunksize
             collected_non_loss_data = forward_backward_func(
                 forward_step_func=forward_step_func,
                 data_iterator=data_iterator,
                 model=model,
-                num_microbatches=eval_num_microbatches,
-                seq_length=args.seq_length,
+                num_microbatches=non_loss_eval_num_microbatches,
+                seq_length=non_loss_eval_seq_length,
                 micro_batch_size=eval_micro_batch_size,
                 decoder_seq_length=args.decoder_seq_length,
                 forward_only=True,

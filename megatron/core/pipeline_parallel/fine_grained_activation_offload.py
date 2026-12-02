@@ -834,13 +834,17 @@ class PipelineOffloadManager:
 
     def set_last_layer(self, is_last_layer):
         """Mark whether the current forward chunk is processing its last layer."""
-        self._pending_last_layer = is_last_layer
-        self._apply_pending_last_layer(self._cur_forward_chunk)
+        if self._cur_forward_chunk is not None:
+            self._cur_forward_chunk.is_last_layer = is_last_layer
+            self._pending_last_layer = None
+        else:
+            self._pending_last_layer = is_last_layer
 
     def _apply_pending_last_layer(self, chunk):
         """Apply the last-layer marker to an active or newly selected forward chunk."""
         if chunk is not None and self._pending_last_layer is not None:
             chunk.is_last_layer = self._pending_last_layer
+            self._pending_last_layer = None
 
     def cur_backward_chunk(self):
         """Get the current backward pass chunk handler."""

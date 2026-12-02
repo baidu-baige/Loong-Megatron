@@ -254,7 +254,10 @@ class MultiLatentAttention(Attention):
         self.key_hidden_size = self.q_head_dim
         self.val_hidden_size = self.config.v_head_dim
         self.padding_v_head_dim = False
-        if self.config.enable_chunkpipe:
+        if (
+            self.config.enable_chunkpipe
+            and self.config.experimental_attention_variant != "dsa"
+        ):
             self.v_channels = self.q_head_dim
             self.padding_v_head_dim = True
 
@@ -308,6 +311,9 @@ class MultiLatentAttention(Attention):
                 "'rope' and 'yarn'"
             )
 
+        core_attn_extra_init_kwargs = {}
+        if self.config.experimental_attention_variant == "dsa":
+            core_attn_extra_init_kwargs["is_mtp_layer"] = is_mtp_layer
         self.core_attention = build_module(
             submodules.core_attention,
             config=self.config,
@@ -319,6 +325,7 @@ class MultiLatentAttention(Attention):
             v_channels=self.v_channels,
             cp_comm_type=cp_comm_type,
             pg_collection=self.pg_collection,
+            **core_attn_extra_init_kwargs,
         )
 
         # Output.
@@ -892,13 +899,18 @@ class MultiLatentAttention(Attention):
                                 else tensor
                             )
 
+                        sft_chunk_attn_mask_type = (
+                            AttnMaskType.causal
+                            if self.config.experimental_attention_variant == "dsa"
+                            else AttnMaskType.causal_bottom_right
+                        )
                         core_attn_out = self._run_core_attention(
                             _ensure_sbhd(query),
                             _ensure_sbhd(key),
                             _ensure_sbhd(value),
                             attention_mask,
                             packed_seq_params=None,
-                            attn_mask_type=AttnMaskType.causal_bottom_right,
+                            attn_mask_type=sft_chunk_attn_mask_type,
                             **core_attention_extra_kwargs,
                         )
                     else:

@@ -37,6 +37,7 @@ from megatron.core.utils import (
     get_model_type,
     nvtx_range_pop,
     nvtx_range_push,
+    unwrap_model,
 )
 
 from .combined_1f1b import (
@@ -793,7 +794,9 @@ def remove_key_value_cache(model, micro_batch_index, mtp_num_layers):
         return
     if not parallel_state.is_pipeline_last_stage(ignore_virtual=True):
         return
-    mtp_layers = get_attr_wrapped_model(model, "mtp")
+    mtp_layers = getattr(unwrap_model(model), "mtp", None)
+    if mtp_layers is None:
+        return
     for mtp_layer in mtp_layers.layers[:mtp_num_layers]:
         for attention in _iter_chunkpipe_attention_modules(mtp_layer.mtp_model_layer):
             attention.delete_chunk_key_value_cache(micro_batch_index)
@@ -826,7 +829,9 @@ def clear_key_value_cache(model, mtp_num_layers):
         return
     if not parallel_state.is_pipeline_last_stage(ignore_virtual=True):
         return
-    mtp_layers = get_attr_wrapped_model(model, "mtp")
+    mtp_layers = getattr(unwrap_model(model), "mtp", None)
+    if mtp_layers is None:
+        return
     for mtp_layer in mtp_layers.layers[:mtp_num_layers]:
         for attention in _iter_chunkpipe_attention_modules(mtp_layer.mtp_model_layer):
             attention.clear_chunk_key_value_cache()
@@ -1508,6 +1513,11 @@ def get_extended_schedule_table(num_microbatches, num_model_chunks, microbatch_g
         microbatch_group_size_per_vp_stage = min(microbatch_group_size_per_vp_stage,
                         int(parallel_state.get_pipeline_model_parallel_world_size() / num_chunks))
         microbatch_group_size_per_vp_stage = max(microbatch_group_size_per_vp_stage, 1)
+    if num_microbatches % num_chunks != 0:
+        raise ValueError(
+            "ChunkPipe requires num_microbatches to be divisible by num_chunks: "
+            f"num_microbatches={num_microbatches}, num_chunks={num_chunks}."
+        )
     sequence_schedule = get_schedule_table(
         num_microbatches // num_chunks, num_model_chunks, microbatch_group_size_per_vp_stage
     )
@@ -1804,7 +1814,7 @@ def forward_backward_pipelining_with_interleaving_with_chunkpipe(
             msg += 'and reduces throughput.'
             raise RuntimeError(msg)
 
-    tensor_shape = [seq_length, micro_batch_size, config.hidden_size]
+    tensor_shape = [seq_length, micro_batch_size, _get_pipeline_hidden_size(config)]
     tensor_shape[0] = tensor_shape[0] // cp_group.size()
     if config.sequence_parallel:
         tensor_shape[0] = tensor_shape[0] // tp_group.size()
@@ -3029,9 +3039,9 @@ def forward_backward_pipelining_with_interleaving_with_chunkpipe(
                         p2p_grad_queue[next_backward_model_chunk_id].append(
                             bwd_recv_buffer[k % bwd_recv_buffer_size])
                     else:
-                        output_tensor_grads[next_backward_model_chunk_id].append(
-                            bwd_recv_buffer[k % bwd_recv_buffer_size]
-                        )
+                        output_tensor_grads[next_backward_model_chunk_id][
+                            next_backward_microbatch_id
+                        ].append(bwd_recv_buffer[k % bwd_recv_buffer_size])
                     bwd_recv_buffer[(k + 1) % bwd_recv_buffer_size] = None
 
             else:
@@ -4844,10 +4854,14 @@ def forward_backward_pipelining_without_interleaving_chunkpipe(
                 [model],
                 total_num_tokens,
                 pg_collection=pg_collection,
+                force_all_reduce=force_all_reduce,
             )
         else:
             config.finalize_model_grads_func(
-                [model], None, pg_collection=pg_collection,
+                [model],
+                None,
+                pg_collection=pg_collection,
+                force_all_reduce=force_all_reduce,
             )
 
     if config.timers is not None:

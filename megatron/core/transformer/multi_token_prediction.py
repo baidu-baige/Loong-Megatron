@@ -1629,7 +1629,11 @@ class MultiTokenPredictionLayer(MegatronModule):
                 f"mtp_input_mask shape {mtp_input_mask.shape} must match "
                 f"input_ids shape {input_ids.shape}"
             )
-        if padding_mask is not None and self.config.sequence_parallel:
+        if (
+            padding_mask is not None
+            and self.config.sequence_parallel
+            and not getattr(self.config, 'enable_chunkpipe', False)
+        ):
             # The mask is SP-sharded, while IDs and CP metadata cover the full
             # CP-local sequence. Restore that sequence before either layout's roll.
             padding_mask = gather_from_sequence_parallel_region(
@@ -2828,12 +2832,16 @@ class MultiTokenPredictionBlock(MegatronModule):
                 if full_padding_mask is None:
                     layer_padding_mask = None
                 else:
-                    sequence_parallel_scale = (
-                        get_pg_size(self.tp_group) if self.sequence_parallel else 1
-                    )
-                    layer_padding_mask = full_padding_mask[
-                        :, : chunk_size // sequence_parallel_scale
-                    ].clone()
+                    layer_padding_mask = full_padding_mask[:, :chunk_size].clone()
+                    if self.sequence_parallel:
+                        layer_padding_mask = (
+                            scatter_to_sequence_parallel_region(
+                                layer_padding_mask.transpose(0, 1).contiguous(),
+                                group=self.tp_group,
+                            )
+                            .transpose(0, 1)
+                            .contiguous()
+                        )
             else:
                 layer_input_ids = input_ids
                 layer_position_ids = position_ids

@@ -110,10 +110,14 @@ class DSAIndexShareCarrier:
     so a consuming layer reads back the indices produced by its own microbatch.
     """
 
-    __slots__ = (_DSA_INDEX_SHARE_HOLDER_ATTR,)
+    __slots__ = (
+        _DSA_INDEX_SHARE_HOLDER_ATTR,
+        "_dsa_index_share_topk_length_holder",
+    )
 
     def __init__(self):
         self._dsa_index_share_topk_holder = None
+        self._dsa_index_share_topk_length_holder = None
 
 
 def _unfused_absorbed_dsa_fn(
@@ -1659,9 +1663,7 @@ class DSAIndexer(MegatronModule):
         chunk_index, effective_group, microbatch_index = (
             self._chunkpipe_group_state(forward=self.config.chunkpipe_forward)
         )
-        if chunk_index == effective_group - 1:
-            return key
-        if not self.config.chunkpipe_forward:
+        if chunk_index < effective_group - 1 and not self.config.chunkpipe_forward:
             self._register_current_key_gradient_hook(key, microbatch_index)
         if chunk_index == 0:
             return key
@@ -2140,9 +2142,14 @@ class DSAttention(MegatronModule):
         self.cp_comm_type = dsa_layout.normalize_cp_comm_type(cp_comm_type)
 
     def _get_index_share_carrier(
-        self, packed_seq_params: Optional[PackedSeqParams], attention_mask: Optional[torch.Tensor]
+        self,
+        packed_seq_params: Optional[PackedSeqParams],
+        attention_mask: Optional[torch.Tensor],
+        index_share_carrier: Optional[object] = None,
     ) -> object:
         """Return the object that carries DSA top-k sharing state for this forward."""
+        if index_share_carrier is not None:
+            return index_share_carrier
         if packed_seq_params is not None:
             return packed_seq_params
         return attention_mask if attention_mask is not None else self.config
@@ -2151,9 +2158,12 @@ class DSAttention(MegatronModule):
         self,
         packed_seq_params: Optional[PackedSeqParams],
         attention_mask: Optional[torch.Tensor] = None,
+        index_share_carrier: Optional[object] = None,
     ) -> dict[int, torch.Tensor]:
         """Return the per-forward top-k holder for DSA index sharing."""
-        carrier = self._get_index_share_carrier(packed_seq_params, attention_mask)
+        carrier = self._get_index_share_carrier(
+            packed_seq_params, attention_mask, index_share_carrier
+        )
         holder = getattr(carrier, self._HOLDER_ATTR, None)
         if holder is None:
             holder = {}
@@ -2164,9 +2174,12 @@ class DSAttention(MegatronModule):
         self,
         packed_seq_params: Optional[PackedSeqParams],
         attention_mask: Optional[torch.Tensor] = None,
+        index_share_carrier: Optional[object] = None,
     ) -> dict[int, torch.Tensor]:
         """Return the optional per-forward top-k length holder."""
-        carrier = self._get_index_share_carrier(packed_seq_params, attention_mask)
+        carrier = self._get_index_share_carrier(
+            packed_seq_params, attention_mask, index_share_carrier
+        )
         holder = getattr(carrier, self._LENGTH_HOLDER_ATTR, None)
         if holder is None:
             holder = {}
@@ -2191,6 +2204,7 @@ class DSAttention(MegatronModule):
         attention_bias: torch.Tensor = None,
         packed_seq_params: PackedSeqParams = None,
         up_v_weight: Optional[torch.Tensor] = None,
+        index_share_carrier: Optional[object] = None,
     ):
         """
         Forward pass for Sparse Attention.
@@ -2417,9 +2431,6 @@ class DSAttention(MegatronModule):
                         )
                     value = value.index_select(0, kv_reorder_idx)
 
-        if self.config.enable_chunkpipe and self.indexer is not None:
-            k = self.indexer.cache_and_concat_chunk_indexer_keys(k)
-
         skv = key.size(0)
 
         if self.config.enable_chunkpipe and cp_size == 1:
@@ -2528,12 +2539,16 @@ class DSAttention(MegatronModule):
         )
 
         topk_holder = (
-            self._get_index_share_topk_holder(packed_seq_params, attention_mask)
+            self._get_index_share_topk_holder(
+                packed_seq_params, attention_mask, index_share_carrier
+            )
             if self.index_share
             else None
         )
         topk_length_holder = (
-            self._get_index_share_topk_length_holder(packed_seq_params, attention_mask)
+            self._get_index_share_topk_length_holder(
+                packed_seq_params, attention_mask, index_share_carrier
+            )
             if self.index_share
             else None
         )
@@ -2576,6 +2591,8 @@ class DSAttention(MegatronModule):
                             f"k_seqlen={k.size(0)}, expected={kv_reorder_idx.numel()}"
                         )
                     k = k.index_select(0, kv_reorder_idx)
+                if self.config.enable_chunkpipe:
+                    k = self.indexer.cache_and_concat_chunk_indexer_keys(k)
                 if sequence_parallel_tp and q.size(0) != sq:
                     if (
                         q.size(0) != sequence_parallel_tp_full_rows
@@ -2663,7 +2680,8 @@ class DSAttention(MegatronModule):
                 DSAIndexerLossLoggingHelper.save_loss_to_tracker(
                     loss=indexer_loss,
                     layer_number=self.layer_number,
-                    num_layers=self.config.num_layers,
+                    num_layers=self.config.num_layers
+                    + (self.config.mtp_num_layers or 0),
                     reduce_group=indexer_reduce_group,
                     avg_group=indexer_avg_group,
                 )
@@ -2750,7 +2768,8 @@ class DSAttention(MegatronModule):
                 DSAIndexerLossLoggingHelper.save_loss_to_tracker(
                     loss=indexer_loss,
                     layer_number=self.layer_number,
-                    num_layers=self.config.num_layers,
+                    num_layers=self.config.num_layers
+                    + (self.config.mtp_num_layers or 0),
                     reduce_group=indexer_reduce_group,
                     avg_group=indexer_avg_group,
                 )

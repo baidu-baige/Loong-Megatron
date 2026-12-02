@@ -2031,6 +2031,10 @@ def validate_args(args, defaults={}):
         args.chunkpipe_variable_chunk = len(set(args.chunk_sizes)) > 1
         if args.chunkpipe_variable_chunk:
             args.variable_seq_lengths = True
+            if not args.multi_latent_attention:
+                raise RuntimeError(
+                    "variable-length ChunkPipe requires --multi-latent-attention."
+                )
             if args.cuda_graph_impl != "none":
                 raise RuntimeError(
                     "variable-length ChunkPipe is incompatible with CUDA graphs."
@@ -2039,6 +2043,20 @@ def validate_args(args, defaults={}):
                 raise RuntimeError(
                     "variable-length ChunkPipe requires --calculate-per-token-loss: "
                     "per-chunk loss normalization otherwise over-weights shorter chunks."
+                )
+
+        if args.enable_chunkpipe:
+            if getattr(args, "moe_paged_stash", False):
+                raise RuntimeError(
+                    "ChunkPipe is incompatible with MoE paged stash."
+                )
+            if getattr(args, "hybrid_context_parallel", False):
+                raise RuntimeError(
+                    "ChunkPipe is incompatible with hybrid context parallelism."
+                )
+            if getattr(args, "overlap_moe_expert_parallel_comm", False):
+                raise RuntimeError(
+                    "ChunkPipe is incompatible with overlap_moe_expert_parallel_comm."
                 )
 
         if (

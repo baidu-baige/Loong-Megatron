@@ -713,13 +713,18 @@ class TransformerBlock(GraphableMegatronModule, MegatronModule):
             recompute_for_chunkpipe = False
             native_recompute = self.config.recompute_granularity == 'full'
             if self.config.enable_chunkpipe:
-                chunk_num = (
-                    self.config.chunkpipe_forward_microbatch
-                    % self.config.chunk_num_per_seq
-                )
+                if self.config.sft_chunkpipe_mode:
+                    chunk_num = self.config.chunkpipe_chunk_idx_in_group
+                    chunk_count = self.config.chunkpipe_current_group_size
+                else:
+                    chunk_num = (
+                        self.config.chunkpipe_forward_microbatch
+                        % self.config.chunk_num_per_seq
+                    )
+                    chunk_count = self.config.chunk_num_per_seq
                 recompute_for_chunkpipe = (
                     chunk_num + self.config.keep_activations_chunks
-                    < self.config.chunk_num_per_seq
+                    < chunk_count
                 )
 
             if (native_recompute or recompute_for_chunkpipe) and self.training:

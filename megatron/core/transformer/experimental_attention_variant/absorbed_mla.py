@@ -14,7 +14,7 @@ can be more efficient for certain attention variants.
 
 import math
 from dataclasses import dataclass
-from typing import NoReturn, Optional, Union
+from typing import Any, NoReturn, Optional, Union
 
 import torch
 
@@ -217,6 +217,9 @@ class AbsorbedMLASelfAttention(Attention):
                 "'rope' and 'yarn'"
             )
 
+        core_attention_kwargs = {}
+        if self.config.experimental_attention_variant == "dsa":
+            core_attention_kwargs["is_mtp_layer"] = is_mtp_layer
         self.core_attention = build_module(
             submodules.core_attention,
             config=self.config,
@@ -228,6 +231,7 @@ class AbsorbedMLASelfAttention(Attention):
             v_channels=self.config.kv_lora_rank,
             cp_comm_type=cp_comm_type,
             pg_collection=self.pg_collection,
+            **core_attention_kwargs,
         )
 
         # Output.
@@ -757,6 +761,7 @@ class AbsorbedMLASelfAttention(Attention):
         position_ids=None,
         attn_mask_type=None,
         packed_seq_params=None,
+        index_share_carrier=None,
     ):
         """Forward method with selective activation checkpointing."""
 
@@ -780,6 +785,7 @@ class AbsorbedMLASelfAttention(Attention):
                 position_ids=position_ids,
                 attn_mask_type=attn_mask_type,
                 packed_seq_params=packed_seq_params,
+                index_share_carrier=index_share_carrier,
             )
             return output_
 
@@ -814,6 +820,7 @@ class AbsorbedMLASelfAttention(Attention):
         packed_seq_params=None,
         position_ids=None,
         sequence_len_offset=None,
+        index_share_carrier: Optional[Any] = None,
         *,
         inference_params=None,
     ):
@@ -856,6 +863,7 @@ class AbsorbedMLASelfAttention(Attention):
                 v_up_weight,
                 position_ids=position_ids,
                 packed_seq_params=packed_seq_params,
+                index_share_carrier=index_share_carrier,
             )
         else:
             core_attn_out = self.core_attention(
@@ -869,6 +877,7 @@ class AbsorbedMLASelfAttention(Attention):
                 position_ids=position_ids,
                 packed_seq_params=packed_seq_params,
                 attn_mask_type=self.attn_mask_type,
+                index_share_carrier=index_share_carrier,
             )
 
         # ==================================

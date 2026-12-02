@@ -162,7 +162,12 @@ def get_batch(data_iterator, vp_stage: Optional[int] = None, config=None):
         cp_size=cp_size,
         tp_rank=tp_rank,
         micro_batch_size=args.micro_batch_size,
-        seq_length=args.seq_length,
+        seq_length=(
+            args.chunksize
+            if getattr(args, "enable_chunkpipe", False)
+            and not getattr(args, "chunkpipe_variable_chunk", False)
+            else args.seq_length
+        ),
         mtp_on_this_rank=mtp_on_this_rank,
         pipeline_model_parallel_size=args.pipeline_model_parallel_size,
         is_pipeline_first_stage=mpu.is_pipeline_first_stage(),

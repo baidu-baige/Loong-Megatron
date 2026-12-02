@@ -2345,11 +2345,11 @@ def apply_chunkpipe_runtime_metadata(config, batch: dict[str, Any]) -> None:
         )
 
     if (
-        component_sizes is None
+        (component_sizes is None or len(component_sizes) == 0)
         and config.chunkpipe_current_group_size > 0
         and (
             config.chunkpipe_chunk_idx_in_group == 0
-            or config.chunkpipe_component_sizes is None
+            or not config.chunkpipe_component_sizes
         )
     ):
         config.chunkpipe_component_sizes = [config.chunkpipe_current_group_size]
