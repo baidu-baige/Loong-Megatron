@@ -3461,6 +3461,21 @@ def _add_moe_args(parser):
 
 def _add_mla_args(parser):
     group = parser.add_argument_group(title="mla")
+    if '--mtp-loss-scaling-factor-decay-ratio' not in parser._option_string_actions:
+        group.add_argument(
+            '--mtp-loss-scaling-factor-decay-ratio',
+            type=float,
+            default=1.0,
+            help="Legacy MTP decay-ratio configuration. No loss consumer applies this value.",
+        )
+    if '--mtp-connection-type' not in parser._option_string_actions:
+        group.add_argument(
+            '--mtp-connection-type',
+            type=str,
+            choices=('sequential', 'parallel'),
+            default='sequential',
+            help="How MTP heads connect to the decoder: sequential or parallel.",
+        )
     group.add_argument('--q-lora-rank', type=int, default=None,
                        help="Rank of Query tensor's low rank representation.")
     group.add_argument('--kv-lora-rank', type=int, default=32,
