@@ -23,13 +23,13 @@ from megatron.core.transformer.moe.moe_utils import (
     MoECudaGraphPartialCaptureSignal,
     MoECudaGraphTensorStore,
     get_default_pg_collection,
+    get_echo_log_step,
     initialize_cuda_monitoring,
     maybe_skip_or_early_return_by_cudagraph,
     monitor_max_dispatcher_tokens,
     monitor_max_memory_usage,
     write_monitor_data_to_file,
 )
-from megatron.core.transformer.moe.offloading_planner import gen_offloading_plan
 from megatron.core.transformer.moe.router import TopKRouter
 from megatron.core.transformer.moe.shared_experts import SharedExpertMLP
 from megatron.core.transformer.moe.token_dispatcher import (
@@ -291,6 +291,9 @@ class MoELayer(BaseMoELayer):
         Args:
             name (str | None): module instance name passed top-down from its paranet module
         """
+        if config.moe_enable_echo and not HAVE_TRITON:
+            raise ImportError("--moe-enable-echo requires Triton. Install triton or disable ECHO.")
+
         self.submodules = not_none(submodules)
         # TODO(Hepteract): delete the usage of the global parallel_state.
         # Initialize process groups with the global parallel_state.
@@ -437,6 +440,7 @@ class MoELayer(BaseMoELayer):
                 self.config,
                 gradient_accumulation_fusion=False,
                 moe_enable_echo=False,
+                moe_echo_expert_dispatch_overlap=False,
             )
             self.experts = self.submodules.experts(
                 num_echo_local_experts + self.num_home_experts,
@@ -449,6 +453,12 @@ class MoELayer(BaseMoELayer):
             )
             self.home_expert_indices = list(range(self.num_home_experts))
             self.experts.free_expert_parameters(self.echo_expert_indices)
+            self.experts.is_echo_experts = True
+            self.experts.num_home_experts = self.num_home_experts
+            self.experts.linear_fc1.is_echo_experts = True
+            self.experts.linear_fc2.is_echo_experts = True
+            self.experts.linear_fc1.num_home_gemms = self.num_home_experts
+            self.experts.linear_fc2.num_home_gemms = self.num_home_experts
         else:
             self.experts = self.submodules.experts(
                 self.num_local_experts,
@@ -824,6 +834,8 @@ class MoELayer(BaseMoELayer):
 
     def _echo_route(self, hidden_states: torch.Tensor):
         """Route tokens and build the ECHO overflow-assignment plan."""
+        from megatron.core.transformer.moe.offloading_planner import gen_offloading_plan
+
         with torch.cuda.nvtx.range("router"):
             probs, routing_map = self.router(hidden_states)
 
@@ -873,12 +885,6 @@ class MoELayer(BaseMoELayer):
                     rerouted_tokens_per_rank,
                 )
 
-            if self.config.moe_echo_log_file is not None:
-                self._echo_log(
-                    tokens_per_expert_per_ep_rank,
-                    rerouting_map,
-                    expert_offloading_map,
-                )
                 GLOBAL_MOE_ROUTING_TRACKER.add_data(
                     self.layer_number,
                     "tokens_per_expert_per_ep_rank",
@@ -891,6 +897,13 @@ class MoELayer(BaseMoELayer):
                 ).sum(dim=[0, 2])
                 GLOBAL_MOE_ROUTING_TRACKER.add_data(
                     self.layer_number, "tokens_per_rank", tokens_per_rank
+                )
+
+            if self.config.moe_echo_log_file is not None:
+                self._echo_log(
+                    tokens_per_expert_per_ep_rank,
+                    rerouting_map,
+                    expert_offloading_map,
                 )
         return rerouting_map, rerouted_probs, expert_offloading_map
 
@@ -911,7 +924,7 @@ class MoELayer(BaseMoELayer):
             return preprocess()
 
         with torch.cuda.stream(dispatch_stream):
-            dispatch_stream.wait_stream(torch.cuda.current_stream())
+            dispatch_stream.wait_stream(torch.cuda.default_stream())
             return preprocess()
 
     def _prepare_echo_expert_dispatch(self, expert_offloading_map: torch.Tensor):
@@ -1110,9 +1123,9 @@ class MoELayer(BaseMoELayer):
         All EP ranks must call this together (collective ops inside).
         Only EP rank 0 writes the result to file.
         """
-        from megatron.training.global_vars import get_args
-        args = get_args()
-        iteration = args.curr_iteration
+        iteration = get_echo_log_step()
+        if iteration is None:
+            return
 
         # Step filter — consistent across all ranks, no collective ops yet
         if self.config.moe_echo_log_steps is not None:

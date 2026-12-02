@@ -692,19 +692,7 @@ class TransformerBlock(GraphableMegatronModule, MegatronModule):
 
         with rng_context, outer_quantization_context:
             # Forward pass.
-            recompute_for_chunkpipe = False
-            native_recompute = self.config.recompute_granularity == 'full'
-            if self.config.enable_chunkpipe:
-                chunk_num = (
-                    self.config.chunkpipe_forward_microbatch
-                    % self.config.chunk_num_per_seq
-                )
-                recompute_for_chunkpipe = (
-                    chunk_num + self.config.keep_activations_chunks
-                    < self.config.chunk_num_per_seq
-                )
-
-            if (native_recompute or recompute_for_chunkpipe) and self.training:
+            if self.config.recompute_granularity == 'full' and self.training:
                 checkpointed_result = checkpointed_forward(
                     self,
                     hidden_states=hidden_states,

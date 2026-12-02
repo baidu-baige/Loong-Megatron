@@ -3,6 +3,9 @@
 import functools
 import math
 import os
+from collections.abc import Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import datetime
 from typing import List, Optional, Tuple, Union
@@ -1857,6 +1860,22 @@ class MoERoutingTracker:
 
 
 GLOBAL_MOE_ROUTING_TRACKER = MoERoutingTracker()
+_ECHO_LOG_STEP: ContextVar[int | None] = ContextVar("echo_log_step", default=None)
+
+
+@contextmanager
+def echo_log_step(iteration: int | None) -> Iterator[None]:
+    """Provide the caller's step to ECHO text diagnostics for one forward/backward scope."""
+    token = _ECHO_LOG_STEP.set(iteration)
+    try:
+        yield
+    finally:
+        _ECHO_LOG_STEP.reset(token)
+
+
+def get_echo_log_step() -> int | None:
+    """Return the step supplied by the current diagnostics caller, if any."""
+    return _ECHO_LOG_STEP.get()
 
 
 CUDA_MONITOR_UTIL = {}

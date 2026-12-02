@@ -1,9 +1,6 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
-from typing import Optional
-
 import torch
-from torch import Tensor
 
 from megatron.core import tensor_parallel
 from megatron.core.fusions.fused_bias_dropout import get_bias_dropout_add
@@ -11,7 +8,7 @@ from megatron.core.fusions.fused_moe_residual_add import (
     can_use_fused_moe_residual_add,
     fused_moe_residual_add,
 )
-from megatron.core.packed_seq_params import PackedSeqParams
+from megatron.core.models.common.utils import MoEExpertBackwardDW
 from megatron.core.pipeline_parallel.fine_grained_activation_offload import (
     FineGrainedActivationOffloadingInterface as off_interface,
 )
@@ -48,35 +45,26 @@ def build_transformer_layer_callables(layer: TransformerLayer):
     functions. This decomposition separates computation-heavy tasks (e.g., self-attention,
     MLP) from communication-heavy tasks (e.g., MoE's All-to-All).
 
-    The six callables align with the schedule plan's slot order:
-    1. pre_dispatch_computation (computation):
-       attention -> pre-MLP layernorm -> router -> dispatch preprocess.
-       For dense layers this is just the attention pass.
-    2. moe_dispatch (communication): MoE dispatch All-to-All.
-    3. mlp / moe_experts (computation): dense MLP or routed-experts compute.
-    4. moe_combine (communication): MoE combine All-to-All.
-    5. post_combine (computation): MoE combine postprocess and MLP residual.
-    6. mtp_post_process (computation): always ``None`` here; only the MTP
-       wrapper in ``common/fine_grained_callables.py`` fills this slot.
+    The forward slots are pre-dispatch, dispatch, MLP, combine, post-combine,
+    MTP postprocess (unused here), and optional post-attention. When post-attention
+    has its own node, pre-dispatch contains only attention. A fused replay keeps both
+    regions in pre-dispatch.
 
-    By assigning these functions to different CUDA streams (e.g., a compute stream
-    and a communication stream), the scheduler can overlap their execution, preventing
-    tasks from competing for resources and hiding communication latency by running them
-    in parallel with functions from other micro-batches.
-
-    Args:
-        layer: The transformer layer to build callables for.
-
-    Returns:
-        A tuple containing:
-        - forward_funcs: List of 6 callables, one per slot in the schedule plan
-          (pre_dispatch_computation, moe_dispatch, mlp, moe_combine,
-          post_combine, mtp_post_process=None).
-        - backward_dw: Dict mapping slot name to the delayed-wgrad callable
-          (keys: "pre_dispatch_computation", "mlp").
+    Returns the forward slots and the delayed weight-gradient callables by node name.
     """
 
     is_moe = isinstance(layer.mlp, MoELayer)
+    split_post_attention = (
+        is_moe
+        and not layer.config.moe_enable_echo
+        and layer.config.cuda_graph_impl != "transformer_engine"
+    )
+    recompute_shared_experts = (
+        split_post_attention
+        and layer.a2a_overlap_mlp_recompute
+        and layer.mlp.use_shared_expert
+        and not layer.mlp.shared_expert_overlap
+    )
     enable_deepep = (
         layer.config.moe_token_dispatcher_type == "flex"
         and layer.config.moe_flex_dispatcher_backend in ("deepep", "deepepv2")
@@ -104,19 +92,93 @@ def build_transformer_layer_callables(layer: TransformerLayer):
             )
         return tensor_parallel.checkpoint(forward_func, False, *inputs)
 
-    def submodule_pre_dispatch_forward(node: ScheduleNode, hidden_states: torch.Tensor):
-        """
-        Performs the same attention forward logic as GPTModel and the forward pass for
-        computations between attention and dispatch:
-            pre mlp layernorm->router->dispatch preprocess
-        """
-
-        use_cuda_graph = (
-            isinstance(layer, GraphableMegatronModule)
-            and hasattr(layer, 'cuda_graphs')
-            and layer.cuda_graphs
+    def attention_kwargs(node):
+        return dict(
+            attention_mask=node.chunk_state.attention_mask,
+            rotary_pos_emb=node.chunk_state.rotary_pos_emb,
+            rotary_pos_cos=node.chunk_state.rotary_pos_cos,
+            rotary_pos_sin=node.chunk_state.rotary_pos_sin,
+            packed_seq_params=node.chunk_state.packed_seq_params,
+            sequence_len_offset=node.chunk_state.sequence_len_offset,
+            padding_mask=getattr(node.chunk_state, "padding_mask", None),
         )
-        if use_cuda_graph:
+
+    def submodule_post_attention_forward(node: ScheduleNode, hidden_states: torch.Tensor):
+        """Normalize activations, route tokens, and prepare dispatch inputs."""
+        padding_mask = getattr(node.chunk_state, "padding_mask", None)
+        packed_seq_params = node.chunk_state.packed_seq_params
+
+        def route_and_preprocess(normalized):
+            probs, routing_map = layer.mlp.route(
+                normalized, padding_mask, packed_seq_params=packed_seq_params
+            )
+            return layer.mlp.preprocess(normalized, probs, routing_map, padding_mask)
+
+        if layer.a2a_overlap_post_attn_recompute:
+            initial_forward = True
+
+            def post_attn_forward(residual):
+                nonlocal initial_forward
+                dispatcher = layer.mlp.token_dispatcher
+                dispatcher_state = None if initial_forward else _snapshot_dispatcher_state(dispatcher)
+                initial_forward = False
+                try:
+                    normalized = apply_module(layer.pre_mlp_layernorm)(residual)
+                    if layer._pre_mlp_layernorm_returns_residual:
+                        normalized, residual = normalized
+                    local_tokens, probs = route_and_preprocess(normalized)
+                    return residual, normalized, local_tokens, probs
+                finally:
+                    _restore_dispatcher_state(dispatcher, dispatcher_state)
+
+            hidden_states, normalized, local_tokens, probs = checkpoint_region(
+                post_attn_forward, hidden_states
+            )
+        else:
+            mlp_norm_manager = off_interface(layer.offload_mlp_norm, hidden_states, "mlp_norm")
+            node.layer_state.mlp_norm_manager = mlp_norm_manager
+            layernorm = apply_module(layer.pre_mlp_layernorm)
+            with mlp_norm_manager as hidden_states:
+                if layer.recompute_pre_mlp_layernorm:
+                    norm_checkpoint = tensor_parallel.CheckpointWithoutOutput(
+                        retain_input_tensors=layer._pre_mlp_layernorm_returns_residual
+                    )
+                    node.layer_state.pre_mlp_norm_checkpoint = norm_checkpoint
+                    normalized = norm_checkpoint.checkpoint(layernorm, hidden_states)
+                else:
+                    normalized = layernorm(hidden_states)
+            if layer._pre_mlp_layernorm_returns_residual:
+                normalized, hidden_states = normalized
+
+        if recompute_shared_experts:
+            node.layer_state.pre_mlp_layernorm_output = node.detach(normalized)
+            shared_expert_output = None
+        elif (
+            layer.config.moe_enable_echo
+            and layer.a2a_overlap_mlp_recompute
+            and layer.mlp.use_shared_expert
+            and not layer.mlp.shared_expert_overlap
+        ):
+            shared_expert_output = checkpoint_region(layer.mlp.shared_experts_compute, normalized)
+        else:
+            shared_expert_output = layer.mlp.shared_experts_compute(normalized)
+
+        if layer.config.moe_enable_echo:
+            routing_map, probs, expert_offloading_map = layer.mlp._echo_route(normalized)
+            local_tokens, probs = layer.mlp.preprocess(normalized, probs, routing_map)
+            node.layer_state.echo_expert_offloading_map = expert_offloading_map
+        elif not layer.a2a_overlap_post_attn_recompute:
+            local_tokens, probs = route_and_preprocess(normalized)
+
+        node.layer_state.residual = node.detach(hidden_states)
+        if shared_expert_output is not None:
+            node.layer_state.shared_expert_output = node.detach(shared_expert_output)
+        return local_tokens, probs
+
+    def submodule_pre_dispatch_forward(node: ScheduleNode, hidden_states: torch.Tensor):
+        """Run attention and, for an unsplit MoE node, prepare token dispatch."""
+        kwargs = attention_kwargs(node)
+        if isinstance(layer, GraphableMegatronModule) and getattr(layer, 'cuda_graphs', None):
             if (
                 layer.a2a_overlap_attn_recompute
                 or layer.a2a_overlap_post_attn_recompute
@@ -126,193 +188,34 @@ def build_transformer_layer_callables(layer: TransformerLayer):
                     "A2A overlap node recompute selectors require the eager fine-grained "
                     "schedule and cannot be isolated from TE CUDA graph replay."
                 )
+            if is_moe and layer.config.moe_enable_echo:
+                raise RuntimeError("ECHO MoE is not supported with fine-grained CUDA graph replay.")
             layer.set_te_cuda_graph_backward_dw_wrapper()
-            forward_func = layer._te_cuda_graph_replay
+            residual, local_tokens, probs, shared = layer._te_cuda_graph_replay(
+                hidden_states=hidden_states, **kwargs
+            )
+            if not is_moe:
+                return residual
+            node.layer_state.residual = node.detach(residual)
+            if shared is not None:
+                node.layer_state.shared_expert_output = node.detach(shared)
+            if layer.recompute_pre_mlp_layernorm:
+                node.layer_state.pre_mlp_norm_checkpoint = layer.pre_mlp_norm_checkpoint
+            return local_tokens, probs
+
+        def attention_forward(attention_input):
+            output, _ = layer._forward_attention(hidden_states=attention_input, **kwargs)
+            return output
+
+        if layer.a2a_overlap_attn_recompute:
+            hidden_states = checkpoint_region(attention_forward, hidden_states)
         else:
-            # wrapper function that keeps consistent api with cuda graph replay
-            def forward_func(
-                hidden_states: Tensor,
-                attention_mask: Optional[Tensor] = None,
-                rotary_pos_emb: Optional[Tensor] = None,
-                rotary_pos_cos: Optional[Tensor] = None,
-                rotary_pos_sin: Optional[Tensor] = None,
-                packed_seq_params: Optional[PackedSeqParams] = None,
-                sequence_len_offset: Optional[Tensor] = None,
-                padding_mask: Optional[Tensor] = None,
-            ):
-                def attention_forward(attention_input):
-                    attention_output, _ = layer._forward_attention(
-                        hidden_states=attention_input,
-                        attention_mask=attention_mask,
-                        rotary_pos_emb=rotary_pos_emb,
-                        rotary_pos_cos=rotary_pos_cos,
-                        rotary_pos_sin=rotary_pos_sin,
-                        packed_seq_params=packed_seq_params,
-                        sequence_len_offset=sequence_len_offset,
-                        padding_mask=padding_mask,
-                    )
-                    return attention_output
-
-                if layer.a2a_overlap_attn_recompute:
-                    hidden_states = checkpoint_region(attention_forward, hidden_states)
-                else:
-                    hidden_states = attention_forward(hidden_states)
-                if getattr(layer.config, 'moe_echo_expert_dispatch_overlap', False):
-                    hidden_states = FlushPendingGradAccum.apply(hidden_states)
-                if not isinstance(layer.mlp, MoELayer):
-                    return hidden_states, None, None, None
-
-                if layer.a2a_overlap_post_attn_recompute:
-                    node.layer_state.mlp_norm_manager = None
-                    post_attn_calls = [0]
-
-                    def post_attn_forward(post_attention_input):
-                        # ``dispatch_preprocess`` mutates the token dispatcher's routing
-                        # metadata. During checkpoint recompute that mutation may run after
-                        # the next microbatch has already advanced the dispatcher state.
-                        # Restore the state that was current when recompute started.
-                        is_recompute = post_attn_calls[0] > 0
-                        post_attn_calls[0] += 1
-                        dispatcher_state = (
-                            _snapshot_dispatcher_state(layer.mlp.token_dispatcher)
-                            if is_recompute
-                            else None
-                        )
-                        try:
-                            pre_mlp_layernorm_output = apply_module(layer.pre_mlp_layernorm)(
-                                post_attention_input
-                            )
-                            if layer._pre_mlp_layernorm_returns_residual:
-                                pre_mlp_layernorm_output, post_attention_input = (
-                                    pre_mlp_layernorm_output
-                                )
-                            probs, routing_map = layer.mlp.route(
-                                pre_mlp_layernorm_output,
-                                padding_mask,
-                                packed_seq_params=packed_seq_params,
-                            )
-                            local_tokens, probs = layer.mlp.preprocess(
-                                pre_mlp_layernorm_output,
-                                probs,
-                                routing_map,
-                                padding_mask,
-                            )
-                            return (
-                                post_attention_input,
-                                pre_mlp_layernorm_output,
-                                local_tokens,
-                                probs,
-                            )
-                        finally:
-                            _restore_dispatcher_state(
-                                layer.mlp.token_dispatcher, dispatcher_state
-                            )
-
-                    (
-                        hidden_states,
-                        pre_mlp_layernorm_output,
-                        local_tokens,
-                        probs,
-                    ) = checkpoint_region(post_attn_forward, hidden_states)
-                else:
-                    mlp_norm_manager = off_interface(
-                        layer.offload_mlp_norm, hidden_states, "mlp_norm"
-                    )
-                    node.layer_state.mlp_norm_manager = mlp_norm_manager
-                    if layer.recompute_pre_mlp_layernorm:
-                        layer.pre_mlp_norm_checkpoint = tensor_parallel.CheckpointWithoutOutput(
-                            retain_input_tensors=layer._pre_mlp_layernorm_returns_residual
-                        )
-                        with mlp_norm_manager as hidden_states:
-                            pre_mlp_layernorm_output = layer.pre_mlp_norm_checkpoint.checkpoint(
-                                apply_module(layer.pre_mlp_layernorm), hidden_states
-                            )
-                    else:
-                        with mlp_norm_manager as hidden_states:
-                            pre_mlp_layernorm_output = apply_module(layer.pre_mlp_layernorm)(
-                                hidden_states
-                            )
-
-                    # When using fused residual norm (e.g. TEFusedResidualRMSNorm),
-                    # the layernorm returns (normalized_output, residual). Unpack
-                    # and use the fused residual for the downstream BDA connection.
-                    if layer._pre_mlp_layernorm_returns_residual:
-                        pre_mlp_layernorm_output, hidden_states = pre_mlp_layernorm_output
-
-                if layer.config.moe_enable_echo:
-                    node.layer_state.pre_mlp_layernorm_output = pre_mlp_layernorm_output
-                    if (
-                        layer.a2a_overlap_mlp_recompute
-                        and layer.mlp.use_shared_expert
-                        and not layer.mlp.shared_expert_overlap
-                    ):
-                        shared_expert_output = checkpoint_region(
-                            layer.mlp.shared_experts_compute, pre_mlp_layernorm_output
-                        )
-                    else:
-                        shared_expert_output = layer.mlp.shared_experts_compute(
-                            pre_mlp_layernorm_output
-                        )
-                    return hidden_states, None, None, shared_expert_output
-
-                shared_expert_output = (
-                    layer.mlp.shared_experts_compute(pre_mlp_layernorm_output)
-                    if layer.mlp.use_shared_expert and not layer.mlp.shared_expert_overlap
-                    else None
-                )
-                # The shared expert is computed eagerly here, matching the
-                # reference MoELayer path. The A2A-overlap MLP checkpoint only
-                # replays routed experts; replaying shared experts as well
-                # introduces BF16 gradient ULP drift.
-                node.layer_state.pre_mlp_layernorm_output = None
-
-                if layer.a2a_overlap_post_attn_recompute:
-                    return hidden_states, local_tokens, probs, shared_expert_output
-
-                # Same routing inputs as the eager MoELayer.forward path: the padding mask is
-                # consumed by the router (dropless HybridEP excludes padded tokens).
-                probs, routing_map = layer.mlp.route(
-                    pre_mlp_layernorm_output, padding_mask, packed_seq_params=packed_seq_params
-                )
-                local_tokens, probs = layer.mlp.preprocess(
-                    pre_mlp_layernorm_output, probs, routing_map, padding_mask
-                )
-                return hidden_states, local_tokens, probs, shared_expert_output
-
-        hidden_states, local_tokens, probs, shared_expert_output = forward_func(
-            hidden_states=hidden_states,
-            attention_mask=node.chunk_state.attention_mask,
-            rotary_pos_emb=node.chunk_state.rotary_pos_emb,
-            rotary_pos_cos=node.chunk_state.rotary_pos_cos,
-            rotary_pos_sin=node.chunk_state.rotary_pos_sin,
-            packed_seq_params=node.chunk_state.packed_seq_params,
-            sequence_len_offset=node.chunk_state.sequence_len_offset,
-            padding_mask=getattr(node.chunk_state, "padding_mask", None),
-        )
-        if not isinstance(layer.mlp, MoELayer):
+            hidden_states = attention_forward(hidden_states)
+        if getattr(layer.config, 'moe_echo_expert_dispatch_overlap', False):
+            hidden_states = FlushPendingGradAccum.apply(hidden_states)
+        if not is_moe or split_post_attention:
             return hidden_states
-
-        pre_mlp_layernorm_output = getattr(node.layer_state, 'pre_mlp_layernorm_output', None)
-        if layer.config.moe_enable_echo:
-            if pre_mlp_layernorm_output is None:
-                raise RuntimeError("ECHO routing requires the pre-MLP layernorm output.")
-            routing_map, probs, expert_offloading_map = layer.mlp._echo_route(
-                pre_mlp_layernorm_output
-            )
-            local_tokens, probs = layer.mlp.preprocess(
-                pre_mlp_layernorm_output, probs, routing_map
-            )
-            node.layer_state.echo_expert_offloading_map = expert_offloading_map
-
-        node.layer_state.pre_mlp_layernorm_output = None
-
-        # Detach here for mlp_bda residual connection
-        node.layer_state.residual = node.detach(hidden_states)
-        if layer.mlp.use_shared_expert and not layer.mlp.shared_expert_overlap:
-            # Detach here for shared expert connection in moe_combine
-            node.layer_state.shared_expert_output = node.detach(shared_expert_output)
-
-        return local_tokens, probs
+        return submodule_post_attention_forward(node, hidden_states)
 
     def submodule_dispatch_forward(
         node: ScheduleNode, local_tokens: torch.Tensor, probs: torch.Tensor
@@ -347,8 +250,8 @@ def build_transformer_layer_callables(layer: TransformerLayer):
             post dispatch->experts->combine preprocess
         """
         dispatched_probs = node.layer_state.dispatched_probs
-        pre_mlp_layernorm_output = getattr(node.layer_state, 'pre_mlp_layernorm_output', None)
         token_dispatcher = layer.mlp.token_dispatcher
+        shared_expert_output = None
         if enable_deepep or enable_hybridep or enable_ncclep:
             metadata = token_dispatcher.metadata
             # update dispatched_probs to be detached version, prevents
@@ -376,7 +279,6 @@ def build_transformer_layer_callables(layer: TransformerLayer):
             return expert_output
 
         if layer.a2a_overlap_mlp_recompute:
-            recompute_shared_experts = False
 
             def checkpointed_experts(
                 routed_tokens,
@@ -424,14 +326,14 @@ def build_transformer_layer_callables(layer: TransformerLayer):
             )
             checkpoint_inputs = (permuted_tokens, tokens_per_expert, permuted_probs)
             if recompute_shared_experts:
-                checkpoint_inputs += (pre_mlp_layernorm_output,)
+                checkpoint_inputs += (node.layer_state.pre_mlp_layernorm_output,)
+                node.layer_state.pre_mlp_layernorm_output = None
             expert_output, shared_expert_output = checkpoint_region(
                 recompute_safe_experts, *checkpoint_inputs
             )
-            expert_output = layer.mlp.token_dispatcher.combine_preprocess(expert_output)
-            if recompute_shared_experts:
+            expert_output = token_dispatcher.combine_preprocess(expert_output)
+            if shared_expert_output is not None:
                 node.layer_state.shared_expert_output = node.detach(shared_expert_output)
-            node.layer_state.pre_mlp_layernorm_output = None
         else:
             expert_output = routed_expert_forward(dispatched_tokens, dispatched_probs)
 
@@ -441,13 +343,12 @@ def build_transformer_layer_callables(layer: TransformerLayer):
             tokens_per_expert = token_dispatcher.metadata.get_number_of_tokens_per_expert()
             node.layer_state.tokens_per_expert = tokens_per_expert
 
-        if (
-            layer.recompute_pre_mlp_layernorm
-            and not layer.a2a_overlap_post_attn_recompute
-        ):
-            # discard the output of the pre-mlp layernorm and register the recompute
-            # as a gradient hook of expert_output
-            layer.pre_mlp_norm_checkpoint.discard_output_and_register_recompute(expert_output)
+        norm_checkpoint = getattr(node.layer_state, 'pre_mlp_norm_checkpoint', None)
+        if norm_checkpoint is not None:
+            norm_checkpoint.discard_output_and_register_recompute(expert_output)
+            if shared_expert_output is not None:
+                norm_checkpoint.discard_output_and_register_recompute(shared_expert_output)
+            node.layer_state.pre_mlp_norm_checkpoint = None
 
         return expert_output
 
@@ -536,7 +437,10 @@ def build_transformer_layer_callables(layer: TransformerLayer):
     combine_func = submodule_combine_forward if is_moe else raise_not_implemented
     post_combine_func = submodule_post_combine_forward if is_moe else raise_not_implemented
 
-    layer.init_backward_dw_wrapper()
+    if recompute_shared_experts:
+        layer.init_backward_dw_wrapper(shared_experts_in_mlp=True)
+    else:
+        layer.init_backward_dw_wrapper()
 
     forward_funcs = [
         pre_dispatch_func,
@@ -545,6 +449,8 @@ def build_transformer_layer_callables(layer: TransformerLayer):
         combine_func,
         post_combine_func,
         None,
+        submodule_post_attention_forward if split_post_attention else None,
     ]
-    backward_dw = {"pre_dispatch_computation": layer.backward_dw_wrapper, "mlp": layer.mlp}
+    mlp_backward_dw = MoEExpertBackwardDW(layer.mlp, recompute_shared_experts) if is_moe else layer.mlp
+    backward_dw = {"pre_dispatch_computation": layer.backward_dw_wrapper, "mlp": mlp_backward_dw}
     return forward_funcs, backward_dw

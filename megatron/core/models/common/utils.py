@@ -382,6 +382,28 @@ class TransformerLayerNode(ScheduleNode):
         self.submodule = None
 
 
+class MoEExpertBackwardDW:
+    """Delayed weight gradients for experts executed in the MoE MLP node."""
+
+    def __init__(self, moe, include_shared: bool):
+        self.moe = moe
+        self.include_shared = include_shared
+
+    def backward_dw(self):
+        """Compute routed wgrad, followed by shared wgrad if this node owns it."""
+        self.moe.backward_dw()
+        if self.include_shared:
+            self.moe.shared_experts.backward_dw()
+
+    def parameters(self):
+        """Yield parameters whose delayed work runs in this node."""
+        yield from self.moe.experts.parameters()
+        if self.moe.config.moe_latent_size:
+            yield from self.moe.fc2_latent_proj.parameters()
+        if self.include_shared:
+            yield from self.moe.shared_experts.parameters()
+
+
 class _BackwardDWWrapper:
     """Backward weight-gradient wrapper for a transformer pre-dispatch slot.
 
@@ -393,7 +415,7 @@ class _BackwardDWWrapper:
     enabled.
     """
 
-    def __init__(self, layer):
+    def __init__(self, layer, shared_experts_in_mlp: bool = False):
         assert isinstance(
             layer, GraphableMegatronModule
         ), "cuda graphed ep overlap only supports GraphableMegatronModule."
@@ -404,14 +426,16 @@ class _BackwardDWWrapper:
         self.graphed_backward_dw_callable = None
         self.attn_dw_callable = layer.self_attention.backward_dw
         self.submodules = [layer.self_attention]
-        if layer.is_moe_layer:
+        self.shared_expert_dw_callable = None
+        if layer.is_moe_layer and not shared_experts_in_mlp:
             self.shared_expert_dw_callable = partial(
                 layer.mlp.backward_dw, routed_experts=False, shared_experts=True
             )
             if layer.mlp.use_shared_expert:
                 self.submodules.append(layer.mlp.shared_experts)
-        else:
-            self.shared_expert_dw_callable = None
+        elif shared_experts_in_mlp and layer.config.moe_latent_size:
+            self.shared_expert_dw_callable = layer.mlp.fc1_latent_proj.backward_dw
+            self.submodules.append(layer.mlp.fc1_latent_proj)
         self.cuda_graph_modules = layer.config.cuda_graph_modules
 
     def backward_dw(self):

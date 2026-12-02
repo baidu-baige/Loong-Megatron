@@ -275,7 +275,11 @@ class MLP(MegatronModule):
         intermediate_parallel, bias_parallel = apply_module(self.linear_fc1)(hidden_states)
         nvtx_range_pop(suffix="linear_fc1")
 
-        def bias_act_func(intermediate_parallel, bias_parallel):
+        def bias_act_func(
+            intermediate_parallel: torch.Tensor,
+            bias_parallel: torch.Tensor | None,
+            per_token_scale: torch.Tensor | None,
+        ) -> torch.Tensor:
             nvtx_range_push(suffix="activation")
             if self.config.use_te_activation_func:
                 if bias_parallel is not None:
@@ -390,10 +394,12 @@ class MLP(MegatronModule):
         if setup_activation_checkpoint:
             self.activation_checkpoint = tensor_parallel.CheckpointWithoutOutput()
             intermediate_parallel = self.activation_checkpoint.checkpoint(
-                bias_act_func, intermediate_parallel, bias_parallel
+                bias_act_func, intermediate_parallel, bias_parallel, per_token_scale
             )
         else:
-            intermediate_parallel = bias_act_func(intermediate_parallel, bias_parallel)
+            intermediate_parallel = bias_act_func(
+                intermediate_parallel, bias_parallel, per_token_scale
+            )
 
         # [s, b, h]
         nvtx_range_push(suffix="linear_fc2")

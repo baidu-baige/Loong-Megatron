@@ -270,11 +270,17 @@ def test_fine_grained_router_receives_runtime_cp(monkeypatch):
     probs = torch.ones(4, 2)
     mlp = Mock(spec=MoELayer)
     mlp.use_shared_expert = False
+    mlp.shared_experts_compute.return_value = None
     mlp.route.return_value = (probs, probs.bool())
     mlp.preprocess.return_value = (hidden, probs)
     layer = SimpleNamespace(
         mlp=mlp,
-        config=SimpleNamespace(moe_token_dispatcher_type="alltoall"),
+        config=SimpleNamespace(
+            moe_token_dispatcher_type="alltoall", moe_enable_echo=False, cuda_graph_impl="none"
+        ),
+        a2a_overlap_attn_recompute=False,
+        a2a_overlap_post_attn_recompute=False,
+        a2a_overlap_mlp_recompute=False,
         _forward_attention=Mock(return_value=(hidden, None)),
         _forward_mlp=lambda hidden_states: hidden_states,
         offload_mlp_norm=False,
@@ -301,7 +307,8 @@ def test_fine_grained_router_receives_runtime_cp(monkeypatch):
         fine_grained_callables, "off_interface", lambda _enabled, tensor, _name: nullcontext(tensor)
     )
     forward_funcs, _ = fine_grained_callables.build_transformer_layer_callables(layer)
-    forward_funcs[0](node, hidden)
+    attention, *_, post_attention = forward_funcs
+    post_attention(node, attention(node, hidden))
     mlp.route.assert_called_once_with(hidden, padding_mask, packed_seq_params=packed)
 
 

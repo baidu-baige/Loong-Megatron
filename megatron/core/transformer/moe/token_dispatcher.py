@@ -25,6 +25,7 @@ from megatron.core.transformer.moe.fused_a2a import (
     HAVE_HYBRIDEP_DENSE_ROUTING,
     HYBRIDEP_TOKEN_ALIGNMENT,
     HybridEPExpertDispatch,
+    HybridEPExpertDispatchSlot,
     alloc_ep_symm_buffer,
     deepepv2_combine,
     deepepv2_dispatch,
@@ -39,6 +40,7 @@ from megatron.core.transformer.moe.fused_a2a import (
     nccl_ep_dispatch,
     nccl_ep_finalize,
     new_nccl_ep_buffer,
+    require_hybridep,
     set_deepep_num_sms,
 )
 from megatron.core.transformer.moe.moe_utils import (
@@ -1076,11 +1078,7 @@ class _HybridEPManager(_DispatchManager):
         # Used for padding the output for each expert
         self.pad_multiple = None
 
-        if hybrid_ep_dispatch is None:
-            raise ImportError(
-                "HybridEP is not installed. Please install HybridEP package from "
-                "https://github.com/deepseek-ai/DeepEP/tree/hybrid-ep."
-            )
+        require_hybridep()
 
         self.moe_expert_rank_capacity_factor = self.config.moe_expert_rank_capacity_factor
         self.over_budget = torch.zeros(1, dtype=torch.bool, device='cuda')
@@ -2485,7 +2483,7 @@ class MoEElasticExpertDispatcher:
         stacked = torch.stack([weight.ravel() for weight in expert_weights], dim=0)
         permuted_expert_weights, _, _, _, _ = permute(
             stacked,
-            metadata.local_to_global_routing_map,
+            metadata.local_to_global_routing_map.flatten(1),
             num_out_tokens=metadata.num_out_experts,
             fused=False,  # TODO: fix permute fusion with expert dispatch
         )
@@ -2562,8 +2560,11 @@ class MoESyncFreeElasticExpertDispatcher:
     A dispatcher that dispatches expert weights to other EP ranks based on the routing map.
     """
 
-    def __init__(self, config: TransformerConfig, pg_collection: ProcessGroupCollection):
+    def __init__(self, config: TransformerConfig, pg_collection: ProcessGroupCollection) -> None:
+        require_hybridep()
         self.config = config
+        # FC1 and FC2 need separate host flags for consecutive backward combines.
+        self._weight_dispatch_slots: List[Optional[HybridEPExpertDispatchSlot]] = [None, None]
 
         # Initialize process groups
         self.ep_group = pg_collection.ep
@@ -2640,8 +2641,8 @@ class MoESyncFreeElasticExpertDispatcher:
         """
         Dispatch preprocessed expert weights using the HybridEP backend.
 
-        Should be called from a dedicated dispatch stream after
-        expert_dispatch_preprocess has completed on the default stream.
+        When ECHO overlap is enabled, call this on the dispatch stream after it
+        waits for expert_dispatch_preprocess on the compute stream.
 
         Args:
             metadata: MoEElasticExpertMetadata from preprocess.
@@ -2652,23 +2653,33 @@ class MoESyncFreeElasticExpertDispatcher:
         Returns:
             List of dispatched weight tensors received from remote ranks.
         """
-        # Inject buffer_idx into preprocess_meta so forward/backward select the
-        # correct expert_dispatch_buffer (FC1=0, FC2=1).
-        preprocessed['meta']['buffer_idx'] = metadata.buffer_idx
+        slot_idx = metadata.buffer_idx
+        slot = self._weight_dispatch_slots[slot_idx]
+        if slot is None:
+            seq_len, hidden_dim = preprocessed['weight_tensor'].shape
+            num_sms = (
+                self.config.moe_flex_dispatcher_num_sms or self.config.moe_hybridep_num_sms or 16
+            )
+            slot = HybridEPExpertDispatchSlot(
+                group=self.ep_group,
+                hidden_dim=hidden_dim,
+                max_num_of_tokens_per_rank=seq_len,
+                num_local_experts=self.num_local_echo_experts,
+                use_fp8=preprocessed['meta']['fp8_dispatch'],
+                num_sms_dispatch_api=num_sms,
+                num_sms_combine_api=num_sms,
+            )
+            self._weight_dispatch_slots[slot_idx] = slot
+
         result = HybridEPExpertDispatch.apply(
             preprocessed['weight_tensor'],
             preprocessed['routing_map_expanded'],
             preprocessed['scale_tensor'],
             preprocessed['meta'],
-            self.ep_group,
+            slot,
+            self.config.moe_echo_expert_dispatch_overlap,
             metadata.handle,
             self.num_local_echo_experts,
-            self.config.moe_flex_dispatcher_num_sms
-            or self.config.moe_hybridep_num_sms
-            or 16,
-            self.config.moe_flex_dispatcher_num_sms
-            or self.config.moe_hybridep_num_sms
-            or 16,
             self.num_local_echo_experts,
             *expert_weights,
         )

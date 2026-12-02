@@ -37,7 +37,6 @@ _buffer = None
 _elastic_buffer = None
 
 _MoELayer = None
-_expert_dispatch_buf_events = [None, None]
 
 
 def _get_moe_layer_cls():
@@ -1105,14 +1104,33 @@ else:
     nccl_ep_dispatch = None
     nccl_ep_combine = None
 
+
+def require_hybridep() -> None:
+    """Reject HybridEP features when their backend is unavailable."""
+    if hybrid_ep_dispatch is None:
+        raise ImportError(
+            "HybridEP is not installed. Please install HybridEP package from "
+            "https://github.com/deepseek-ai/DeepEP/tree/hybrid-ep."
+        )
+
+
+class HybridEPExpertDispatchSlot:
+    """Own one FC buffer and the event for its most recent backward combine."""
+
+    def __init__(self, **buffer_kwargs) -> None:
+        self.buffer = HybridEPBuffer(**buffer_kwargs)
+        self.combine_event: Optional[torch.cuda.Event] = None
+
+    def record_combine(self) -> None:
+        if self.combine_event is None:
+            self.combine_event = torch.cuda.Event()
+        self.combine_event.record()
+
+
 class HybridEPExpertDispatch(torch.autograd.Function):
     '''
     Fused dispatch operation for expert dispatch using the HybridEP backend
     '''
-    # Two buffers: [0]=FC1, [1]=FC2.  Separate buffers avoid host-flag collision
-    # when backward does two consecutive combine_with_unpermute calls.
-    expert_dispatch_buffers = [None, None]
-
     @staticmethod
     def preprocess(routing_map, weight_chunk_size, *expert_weights):
         '''
@@ -1186,11 +1204,10 @@ class HybridEPExpertDispatch(torch.autograd.Function):
         routing_map_expanded,
         scale_tensor,
         preprocess_meta,
-        group,
+        slot: HybridEPExpertDispatchSlot,
+        defer_accumulation: bool,
         handle,
         num_local_echo_experts,
-        num_sms_dispatch_api,
-        num_sms_combine_api,
         num_dispatched_weights,
         *expert_weights,
     ):
@@ -1210,7 +1227,6 @@ class HybridEPExpertDispatch(torch.autograd.Function):
         fp8_dispatch          = preprocess_meta['fp8_dispatch']
         quantized_tensor_class = preprocess_meta['quantized_tensor_class']
         blockwise_is_2d_scaled = preprocess_meta['blockwise_is_2d_scaled']
-        buffer_idx            = preprocess_meta.get('buffer_idx', 0)
         routing_map           = routing_map_expanded
 
         num_local_home_experts = len(expert_weights)
@@ -1218,23 +1234,15 @@ class HybridEPExpertDispatch(torch.autograd.Function):
         ctx.num_chunks_per_weight = num_chunks_per_weight
         ctx.num_local_echo_experts = num_local_echo_experts
         ctx.num_local_home_experts = num_local_home_experts
-        ctx.buffer_idx = buffer_idx
+        ctx.slot = slot
+        ctx.defer_accumulation = defer_accumulation
+        if defer_accumulation:
+            moe_layer = _get_moe_layer_cls()
+            ctx.dispatch_stream = torch.cuda.current_stream()
+            ctx.grad_combine_event = moe_layer.grad_combine_event
+            ctx.pending_expert_wgrads = moe_layer.pending_expert_wgrads
 
-        # Dispatch the data and scales with hybridep
-        ## Initialize the buffer for hybridep
-        seq_len = routing_map.shape[0]
-        if HybridEPExpertDispatch.expert_dispatch_buffers[buffer_idx] is None:
-            seq_len, hidden_dim = weight_tensor.shape
-            HybridEPExpertDispatch.expert_dispatch_buffers[buffer_idx] = HybridEPBuffer(
-                group=group,
-                hidden_dim=hidden_dim,
-                max_num_of_tokens_per_rank=seq_len,
-                num_local_experts=num_local_echo_experts,
-                use_fp8=fp8_dispatch,
-                num_sms_dispatch_api=num_sms_dispatch_api,
-                num_sms_combine_api=num_sms_combine_api,
-            )
-        buffer = HybridEPExpertDispatch.expert_dispatch_buffers[buffer_idx]
+        buffer = slot.buffer
         non_blocking = num_dispatched_weights is not None
         ctx.non_blocking = non_blocking
         if fp8_dispatch:
@@ -1242,10 +1250,8 @@ class HybridEPExpertDispatch(torch.autograd.Function):
             assert weight_tensor.shape[1] // scale_tensor.shape[1] == 128
         # Per-buffer event sync: wait for THIS buffer's last backward combine to
         # finish on GPU before entering dispatch's host busy-poll.
-        global _expert_dispatch_buf_events
-        buf_event = _expert_dispatch_buf_events[buffer_idx]
-        if buf_event is not None:
-            buf_event.synchronize()
+        if slot.combine_event is not None:
+            slot.combine_event.synchronize()
         if handle is None:
             # Process the dispatch
             (
@@ -1354,7 +1360,6 @@ class HybridEPExpertDispatch(torch.autograd.Function):
         '''
         Backward pass of fused dispatch of the HybridEP backend
         '''
-        buffer_idx = ctx.buffer_idx
         # Last element is grad for handle (None), rest are grad for expert weights
         grad_expert_weights = grad_expert_weights_and_handle[:-1]
         # TODO: dispatch and accmualte the gradient of the expert weights with fp32
@@ -1367,15 +1372,12 @@ class HybridEPExpertDispatch(torch.autograd.Function):
             ctx.num_local_echo_experts * num_chunks_per_weight, -1
         )
 
-        MoELayer = _get_moe_layer_cls()
-        buffer = HybridEPExpertDispatch.expert_dispatch_buffers[buffer_idx]
-        # No event.synchronize() in backward: each FC uses its own buffer (FC1=buf[0],
-        # FC2=buf[1]), so back-to-back combines don't collide on host flags.
-        # event.synchronize() is only needed in FORWARD (before dispatch) to ensure
-        # the corresponding buffer's previous backward combine finished on GPU.
-        if hasattr(MoELayer, 'moe_a2a_stream'):
-            with torch.cuda.stream(MoELayer.moe_a2a_stream):
-                MoELayer.moe_a2a_stream.wait_stream(torch.cuda.default_stream())
+        slot = ctx.slot
+        buffer = slot.buffer
+        # FC1 and FC2 use separate host flags, so consecutive combines need no host wait.
+        if ctx.defer_accumulation:
+            with torch.cuda.stream(ctx.dispatch_stream):
+                ctx.dispatch_stream.wait_stream(torch.cuda.default_stream())
                 combined_expert_grad, _ = buffer.combine_with_unpermute(
                     hidden=expert_grad_tensor,
                     probs=None,
@@ -1384,12 +1386,9 @@ class HybridEPExpertDispatch(torch.autograd.Function):
                     non_blocking=ctx.non_blocking,
                 )
                 # Record event: THIS buffer's combine is done on moe_a2a_stream.
-                global _expert_dispatch_buf_events
-                if _expert_dispatch_buf_events[buffer_idx] is None:
-                    _expert_dispatch_buf_events[buffer_idx] = torch.cuda.Event()
-                _expert_dispatch_buf_events[buffer_idx].record()
+                slot.record_combine()
                 # Record grad_combine_event on moe_a2a_stream right after A2A.
-                MoELayer.grad_combine_event.record()
+                ctx.grad_combine_event.record()
             # No default_stream.wait_stream here: same reason as HybridEPDispatch.backward.
             # grad_combine_event is recorded on moe_a2a_stream and consumed by
             # FlushPendingGradAccum.backward which runs on moe_a2a_stream anyway.
@@ -1402,9 +1401,7 @@ class HybridEPExpertDispatch(torch.autograd.Function):
                 non_blocking=ctx.non_blocking,
             )
             # Record event even on non-stream path
-            if _expert_dispatch_buf_events[buffer_idx] is None:
-                _expert_dispatch_buf_events[buffer_idx] = torch.cuda.Event()
-            _expert_dispatch_buf_events[buffer_idx].record()
+            slot.record_combine()
         # Extract grad for each expert
         weight_grad_list = [
             weight_grad.reshape(weight_shape)
@@ -1416,25 +1413,10 @@ class HybridEPExpertDispatch(torch.autograd.Function):
         # accumulate the returned gradient into main_grad.
         # Here we manually accumulate the expert grad from echo experts into main_grad of home experts.
         #
-        # Deferred add_() via FlushPendingGradAccum:
-        # This backward runs on moe_a2a_stream (the forward was called inside
-        # `with torch.cuda.stream(a2a_stream)`).  We do NOT call add_() here to avoid
-        # inserting pure-compute kernels between consecutive backward A2A ops on
-        # moe_a2a_stream.  Instead we:
-        #   1. Record grad_combine_event on moe_a2a_stream (right after the A2A above).
-        #   2. Stash (weight, wgrad) pairs in MoELayer.pending_expert_wgrads.
-        # FlushPendingGradAccum.backward (inserted in moe_layer.py before dispatch_preprocess)
-        # fires after token_dispatch_bwd and dispatch_preprocess_bwd are submitted to
-        # moe_a2a_stream, so appending add_() there puts it at the end of the queue —
-        # after all backward A2A ops.
-        #
-        # _get_moe_layer_cls() is called at most once per process (result is cached in
-        # _MoELayer).  It must NOT be a bare `from ... import` inside backward because
-        # that can acquire Python's import lock in PyTorch's C++ autograd threads and
-        # cause pybind11 exception-state inconsistencies (aten::detach RecordFunction
-        # warnings).
+        # With overlap, FlushPendingGradAccum queues add_() rather than inserting
+        # it between consecutive weight combines on the dispatch stream.
         dummy_grad_list = []
-        if hasattr(MoELayer, 'moe_a2a_stream'):
+        if ctx.defer_accumulation:
             # Set Python flag immediately so DDP backward hook does not double-accumulate.
             for weight in ctx.expert_weights:
                 assert weight.main_grad is not None, "weight has no main_grad"
@@ -1442,7 +1424,7 @@ class HybridEPExpertDispatch(torch.autograd.Function):
                 dummy_grad_list.append(None)
             # Stash for deferred add_().
             for weight, wgrad in zip(ctx.expert_weights, weight_grad_list):
-                MoELayer.pending_expert_wgrads.append((weight, wgrad))
+                ctx.pending_expert_wgrads.append((weight, wgrad))
         else:
             for i, (weight, wgrad) in enumerate(zip(ctx.expert_weights, weight_grad_list)):
                 assert weight.main_grad is not None, f"weight {i} has no main_grad"
@@ -1450,4 +1432,4 @@ class HybridEPExpertDispatch(torch.autograd.Function):
                 weight.grad_added_to_main_grad = True
                 dummy_grad_list.append(None)
 
-        return None, None, None, None, None, None, None, None, None, None, *dummy_grad_list
+        return None, None, None, None, None, None, None, None, None, *dummy_grad_list

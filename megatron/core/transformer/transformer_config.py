@@ -737,12 +737,6 @@ class TransformerConfig(ModelParallelConfig):
     chunkpipe_chunk_idx_in_group: int = 0
     """Runtime zero-based chunk index within the current ChunkPipe group."""
 
-    chunk_keys: Optional[dict[int, Any]] = None
-    """Runtime cross-chunk key cache."""
-
-    chunk_values: Optional[dict[int, Any]] = None
-    """Runtime cross-chunk value cache."""
-
     chunkpipe_forward: bool = False
     """Whether the scheduler is in the ChunkPipe forward phase."""
 
@@ -1811,8 +1805,6 @@ class TransformerConfig(ModelParallelConfig):
             raise ValueError(
                 "mtp_connection_type='parallel' cannot be combined with mtp_hsm=True."
             )
-        self.chunk_keys = {}
-        self.chunk_values = {}
 
         if self.attn_logit_softcapping is not None and not (
             math.isfinite(self.attn_logit_softcapping) and self.attn_logit_softcapping > 0
@@ -2353,7 +2345,17 @@ class TransformerConfig(ModelParallelConfig):
                     "moe_pad_expert_input_to_capacity"
                 )
 
+        if self.moe_echo_expert_dispatch_overlap and not self.moe_enable_echo:
+            raise ValueError("moe_echo_expert_dispatch_overlap requires moe_enable_echo=True.")
+
         if self.moe_enable_echo:
+            if self.moe_num_hash_layers > 0:
+                raise ValueError("moe_enable_echo does not support hash routing.")
+            if self.add_bias_linear:
+                raise ValueError(
+                    "moe_enable_echo requires add_bias_linear=False because echo expert "
+                    "biases are not dispatched with the expert weights."
+                )
             if not self.gradient_accumulation_fusion:
                 raise ValueError("moe_enable_echo requires gradient_accumulation_fusion.")
             if self.moe_num_echo_experts is None:
@@ -2575,6 +2577,12 @@ class TransformerConfig(ModelParallelConfig):
             raise ValueError(
                 "CPU offloading does not work when activation recomputation is enabled"
             )
+        if self.fine_grained_activation_offloading and self.recompute_granularity == "full":
+            raise ValueError(
+                "Fine-grained activation offloading is not supported with full-layer "
+                "recomputation; the recompute closure does not preserve the offload "
+                "last-layer marker."
+            )
 
         if self.custom_pipeline_recompute_layers is not None:
             if self.recompute_granularity != "full":
@@ -2589,6 +2597,15 @@ class TransformerConfig(ModelParallelConfig):
                     "custom_pipeline_recompute_layers must contain one value per physical "
                     f"pipeline stage: {len(self.custom_pipeline_recompute_layers)} != "
                     f"{self.pipeline_model_parallel_size}."
+                )
+            if any(value < 0 for value in self.custom_pipeline_recompute_layers):
+                raise ValueError("custom_pipeline_recompute_layers values must be nonnegative.")
+            if self.recompute_method == "uniform" and any(
+                value == 0 for value in self.custom_pipeline_recompute_layers
+            ):
+                raise ValueError(
+                    "custom_pipeline_recompute_layers values must be positive with "
+                    "uniform recomputation."
                 )
 
         if self.recompute_granularity is not None:
@@ -2674,6 +2691,11 @@ class TransformerConfig(ModelParallelConfig):
                 assert not invalid_modules, (
                     f"Invalid choices for recompute_modules: {invalid_modules}. "
                     f"Allowed modules are: {allowed_modules}"
+                )
+
+            if self.moe_echo_expert_dispatch_overlap and "moe_act" in self.recompute_modules:
+                raise ValueError(
+                    "moe_echo_expert_dispatch_overlap does not support selective moe_act recompute."
                 )
 
             if "moe_act" in self.recompute_modules and not self.moe_grouped_gemm:
@@ -2933,6 +2955,13 @@ class TransformerConfig(ModelParallelConfig):
                 f'Invalid choices for offload_modules: {invalid_modules}. '
                 f'Allowed modules are: {allowed_modules}'
             )
+            if self.moe_echo_expert_dispatch_overlap and (
+                {"expert_fc1", "moe_act"} & set(self.offload_modules)
+            ):
+                raise ValueError(
+                    "moe_echo_expert_dispatch_overlap does not support fine-grained activation "
+                    "offloading of expert_fc1 or moe_act."
+                )
             if "attn_proj" in self.offload_modules and "core_attn" not in self.offload_modules:
                 raise ValueError(
                     "attn_proj cannot be set to offload_modules alone without core_attn "

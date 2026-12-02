@@ -12,12 +12,10 @@ from megatron.core.inference.utils import InferenceMode
 from megatron.core.jit import jit_fuser
 from megatron.core.packed_seq_params import PackedSeqParams, resolve_cp_group
 from megatron.core.tensor_observation import is_observing_tensor, observe_tensor
-from megatron.core.tensor_parallel import reduce_from_tensor_model_parallel_region
 from megatron.core.transformer.custom_layers.batch_invariant_kernels import (
     is_batch_invariant_mode_enabled,
 )
 from megatron.core.transformer.module import MegatronModule
-from megatron.core.transformer.moe.chunkpipe_aux_loss import DeferredChunkpipeAuxLoss
 from megatron.core.transformer.moe.fused_a2a import HAVE_HYBRIDEP_DENSE_ROUTING
 from megatron.core.transformer.moe.moe_logging import get_moe_metrics_tracker
 from megatron.core.transformer.moe.moe_utils import (
@@ -60,16 +58,6 @@ class _AuxLossGroupConfig:
     def metric_pre_reduce_groups(self) -> Optional[Sequence[torch.distributed.ProcessGroup]]:
         """Reduce eagerly when runtime CP groups cannot be deferred to the logger."""
         return self.loss_reduce_groups if self.metric_avg_group is not None else None
-
-
-@dataclass
-class _ChunkpipeAuxLossState:
-    """Counts owned by one original-forward group and its retained score graphs."""
-
-    tokens_per_expert: torch.Tensor
-    seq_tokens_per_expert: torch.Tensor
-    complete: bool = False
-    global_tokens_per_expert: Optional[torch.Tensor] = None
 
 
 class Router(ABC, MegatronModule):
@@ -507,153 +495,11 @@ class TopKRouter(Router):
                 return True
         return False
 
-    def _get_chunkpipe_group_state(self, forward: bool) -> tuple[int, int, int]:
-        """Return the current chunk index, real group size, and group-start index."""
-        if getattr(self.config, 'sft_chunkpipe_mode', False):
-            chunk_index = self.config.chunkpipe_chunk_idx_in_group
-            effective_group = self.config.chunkpipe_current_group_size or 1
-        else:
-            effective_group = self.config.chunk_num_per_seq
-            microbatch_index = (
-                self.config.chunkpipe_forward_microbatch
-                if forward
-                else self.config.chunkpipe_backward_microbatch
-            )
-            chunk_index = microbatch_index % effective_group
-
-        if effective_group <= 0:
-            raise RuntimeError("ChunkPipe MoE auxiliary loss requires a positive group size")
-        microbatch_index = (
-            self.config.chunkpipe_forward_microbatch
-            if forward
-            else self.config.chunkpipe_backward_microbatch
-        )
-        return chunk_index, effective_group, microbatch_index - chunk_index
-
-    def _accumulate_chunkpipe_tokens_per_expert(
-        self, routing_map: torch.Tensor, seq_length: int
-    ) -> None:
-        """Accumulate local routing histograms across one real ChunkPipe group."""
-        chunk_index, effective_group, microbatch_key = self._get_chunkpipe_group_state(forward=True)
-        flat_tokens = routing_map.sum(dim=0).detach().clone()
-        sequence_tokens = routing_map.reshape(seq_length, -1).sum(dim=0).detach().clone()
-
-        if not hasattr(self, '_chunkpipe_aux_loss_state_map'):
-            self._chunkpipe_aux_loss_state_map = {}
-
-        if chunk_index == 0:
-            self._chunkpipe_aux_loss_state_map[microbatch_key] = _ChunkpipeAuxLossState(
-                flat_tokens, sequence_tokens
-            )
-        else:
-            state = self._chunkpipe_aux_loss_state_map[microbatch_key]
-            state.tokens_per_expert.add_(flat_tokens)
-            state.seq_tokens_per_expert.add_(sequence_tokens)
-
-        state = self._chunkpipe_aux_loss_state_map[microbatch_key]
-        if chunk_index == effective_group - 1:
-            state.complete = True
-            if self.get_aux_loss_coeff("global_aux_loss") > 0:
-                global_tokens_per_expert, _, _ = self._reduce_chunkpipe_tokens_per_expert(
-                    state.tokens_per_expert, (self.tp_dp_cp_group,)
-                )
-                self.global_tokens_per_expert += global_tokens_per_expert
-                self.ga_steps += 1
-                state.global_tokens_per_expert = (
-                    self.global_tokens_per_expert / self.ga_steps
-                ).clone()
-
-    def _discard_chunkpipe_tokens_per_expert(self, microbatch_key: int) -> None:
-        """Release the map's ownership; retained graphs still own their group."""
-        mapping = getattr(self, '_chunkpipe_aux_loss_state_map', None)
-        if mapping is not None:
-            mapping.pop(microbatch_key, None)
-
-    def _reduce_chunkpipe_tokens_per_expert(
-        self,
-        local_tokens_per_expert: torch.Tensor,
-        reduce_groups: Sequence[torch.distributed.ProcessGroup],
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Reduce one local full-group histogram and derive exact token counts."""
-        global_tokens_per_expert = local_tokens_per_expert.clone()
-        for group in reduce_groups:
-            global_tokens_per_expert = reduce_from_tensor_model_parallel_region(
-                global_tokens_per_expert, group
-            )
-        local_num_tokens = local_tokens_per_expert.sum() // self.topk
-        total_num_tokens = global_tokens_per_expert.sum() // self.topk
-        return global_tokens_per_expert, local_num_tokens, total_num_tokens
-
-    def _attach_chunkpipe_aux_loss(
-        self,
-        probs: torch.Tensor,
-        scores_for_aux_loss: torch.Tensor,
-        aux_loss_coeff: float,
-        aux_loss_name: str,
-        aux_loss_groups: _AuxLossGroupConfig,
-        *,
-        sequence_layout: bool = False,
-        bsz: int = 1,
-        global_loss: bool = False,
-    ) -> torch.Tensor:
-        """Defer loss math until the captured original-forward group is complete."""
-        _, effective_group, microbatch_key = self._get_chunkpipe_group_state(
-            forward=self.config.chunkpipe_forward
-        )
-        state = self._chunkpipe_aux_loss_state_map[microbatch_key]
-        local_tokens_per_expert = (
-            state.seq_tokens_per_expert if sequence_layout else state.tokens_per_expert
-        )
-        log_scale = effective_group if self.config.sft_chunkpipe_mode else 1.0
-
-        def evaluate(score_sum: torch.Tensor) -> torch.Tensor:
-            if not state.complete:
-                raise RuntimeError(
-                    "ChunkPipe auxiliary loss backward requires a completed original-forward group"
-                )
-            global_tokens_per_expert, local_num_tokens, total_num_tokens = (
-                self._reduce_chunkpipe_tokens_per_expert(
-                    local_tokens_per_expert, aux_loss_groups.loss_reduce_groups
-                )
-            )
-            scale_num_tokens = total_num_tokens
-            if global_loss:
-                global_tokens_per_expert = state.global_tokens_per_expert
-                _, _, scale_num_tokens = self._reduce_chunkpipe_tokens_per_expert(
-                    local_tokens_per_expert, (self.tp_cp_group,)
-                )
-            aux_loss = (
-                switch_load_balancing_loss_func(
-                    probs=score_sum.unsqueeze(0),
-                    tokens_per_expert=global_tokens_per_expert,
-                    total_num_tokens=total_num_tokens // bsz,
-                    topk=self.topk,
-                    num_experts=self.config.num_moe_experts,
-                    moe_aux_loss_coeff=aux_loss_coeff,
-                    fused=self.config.moe_router_aux_loss_fusion,
-                )
-                / bsz
-            )
-            return self._scale_and_log_load_balancing_loss(
-                score_sum,
-                aux_loss_coeff,
-                aux_loss,
-                aux_loss_name,
-                aux_loss_groups.metric_reduce_group,
-                avg_group=aux_loss_groups.metric_avg_group,
-                needs_dp_avg=aux_loss_groups.metric_needs_dp_avg,
-                valid_token_count=local_num_tokens,
-                aux_loss_logging_reduce_groups=aux_loss_groups.metric_pre_reduce_groups,
-                aux_loss_scale_num_tokens=scale_num_tokens,
-                aux_loss_log_scale=log_scale,
-                aux_loss_grad_scale=float(effective_group),
-            )
-
-        deferred_loss = DeferredChunkpipeAuxLoss.apply(scores_for_aux_loss.sum(dim=0), evaluate)
-        return MoEAuxLossAutoScaler.apply(probs, deferred_loss)
-
     def _dense_route_indices_dtype(self) -> Optional[torch.dtype]:
         """Return the route-index dtype for Flex backends that consume dense top-k indices."""
+        # The ECHO planner counts tokens along the expert axis of a boolean map.
+        if getattr(self.config, "moe_enable_echo", False):
+            return None
         if not self.config.moe_router_fusion:
             return None
         if self.config.moe_token_dispatcher_type != "flex":
@@ -692,10 +538,6 @@ class TopKRouter(Router):
             return probs
 
         aux_loss_groups = self._get_aux_loss_groups(packed_seq_params)
-        if self.config.enable_chunkpipe:
-            return self._attach_chunkpipe_aux_loss(
-                probs, scores_for_aux_loss, aux_loss_coeff, "load_balancing_loss", aux_loss_groups
-            )
         global_tokens_per_expert, local_num_tokens, total_num_tokens = (
             get_tokens_per_expert_and_token_count(
                 routing_map=routing_map,
@@ -754,16 +596,6 @@ class TopKRouter(Router):
         routing_map = routing_map.reshape(seq_length, -1)
 
         aux_loss_groups = self._get_aux_loss_groups(packed_seq_params)
-        if self.config.enable_chunkpipe:
-            return self._attach_chunkpipe_aux_loss(
-                probs,
-                scores_for_aux_loss,
-                seq_aux_loss_coeff,
-                "seq_load_balancing_loss",
-                aux_loss_groups,
-                sequence_layout=True,
-                bsz=bsz,
-            )
         global_tokens_per_expert, local_num_tokens, total_num_tokens = (
             get_tokens_per_expert_and_token_count(
                 routing_map=routing_map,
@@ -772,9 +604,10 @@ class TopKRouter(Router):
                 topk=self.topk * bsz,
             )
         )
-        # local_num_tokens is per-sequence (bsz is folded into the expert dim above) and
-        # floors uneven padding, so use the physical valid-token count for scaling.
-        local_num_tokens = routing_map.sum() // self.topk if with_padding_mask else seq_length * bsz
+
+        # local_num_tokens is per-sequence (bsz is folded into the expert dim above) and floors
+        # uneven padding, so per-token-loss scaling uses the physical valid-token count instead.
+        num_valid_tokens = routing_map.sum() // self.topk if with_padding_mask else seq_length * bsz
 
         aux_loss = (
             switch_load_balancing_loss_func(
@@ -797,7 +630,7 @@ class TopKRouter(Router):
             aux_loss_groups.metric_reduce_group,
             avg_group=aux_loss_groups.metric_avg_group,
             needs_dp_avg=aux_loss_groups.metric_needs_dp_avg,
-            valid_token_count=local_num_tokens,
+            valid_token_count=num_valid_tokens,
             aux_loss_logging_reduce_groups=aux_loss_groups.metric_pre_reduce_groups,
             aux_loss_scale_reduce_groups=aux_loss_groups.loss_reduce_groups,
         )
@@ -815,20 +648,6 @@ class TopKRouter(Router):
         if global_aux_loss_coeff == 0:
             return probs
 
-        if self.config.enable_chunkpipe:
-            return self._attach_chunkpipe_aux_loss(
-                probs,
-                scores_for_aux_loss,
-                global_aux_loss_coeff,
-                "global_load_balancing_loss",
-                _AuxLossGroupConfig(
-                    loss_reduce_groups=(self.tp_dp_cp_group,),
-                    metric_reduce_group=self.tp_dp_cp_group,
-                    metric_avg_group=None,
-                    metric_needs_dp_avg=False,
-                ),
-                global_loss=True,
-            )
         # Use unified function to compute tokens_per_expert and num_tokens
         global_tokens_per_expert, local_num_tokens, total_num_tokens = (
             get_tokens_per_expert_and_token_count(
@@ -838,9 +657,9 @@ class TopKRouter(Router):
                 topk=self.topk,
             )
         )
+
         self.global_tokens_per_expert += global_tokens_per_expert
         self.ga_steps += 1
-
         averated_tokens_per_expert = self.global_tokens_per_expert / self.ga_steps
 
         global_aux_loss = switch_load_balancing_loss_func(
@@ -903,8 +722,6 @@ class TopKRouter(Router):
         aux_loss_logging_reduce_groups: Optional[Sequence[torch.distributed.ProcessGroup]] = None,
         aux_loss_scale_reduce_groups: Optional[Sequence[torch.distributed.ProcessGroup]] = None,
         aux_loss_scale_num_tokens: Optional[Union[int, torch.Tensor]] = None,
-        aux_loss_log_scale: float = 1.0,
-        aux_loss_grad_scale: float = 1.0,
     ):
         """Attach aux loss function to activation and add to logging.
 
@@ -928,42 +745,7 @@ class TopKRouter(Router):
             aux_loss_scale_num_tokens (int or torch.Tensor, optional): Already-reduced token
                 count used directly as the per-token-loss scale, skipping the reduction above.
                 Only used when calculate_per_token_loss is set. Defaults to None.
-            aux_loss_log_scale (float): Multiplier applied only to the recorded metric.
-            aux_loss_grad_scale (float): Multiplier applied only to the autograd contribution.
         """
-        scaled_aux_loss = self._scale_and_log_load_balancing_loss(
-            activation,
-            aux_loss_coeff,
-            aux_loss,
-            aux_loss_name,
-            reduce_group,
-            avg_group=avg_group,
-            needs_dp_avg=needs_dp_avg,
-            valid_token_count=valid_token_count,
-            aux_loss_logging_reduce_groups=aux_loss_logging_reduce_groups,
-            aux_loss_scale_reduce_groups=aux_loss_scale_reduce_groups,
-            aux_loss_scale_num_tokens=aux_loss_scale_num_tokens,
-            aux_loss_log_scale=aux_loss_log_scale,
-            aux_loss_grad_scale=aux_loss_grad_scale,
-        )
-        return MoEAuxLossAutoScaler.apply(activation, scaled_aux_loss)
-
-    def _scale_and_log_load_balancing_loss(
-        self,
-        activation: torch.Tensor,
-        aux_loss_coeff: float,
-        aux_loss: torch.Tensor,
-        aux_loss_name: str,
-        reduce_group: Optional[torch.distributed.ProcessGroup],
-        avg_group: Optional[torch.distributed.ProcessGroup] = None,
-        needs_dp_avg: bool = True,
-        valid_token_count: Optional[Union[int, torch.Tensor]] = None,
-        aux_loss_logging_reduce_groups: Optional[Sequence[torch.distributed.ProcessGroup]] = None,
-        aux_loss_scale_reduce_groups: Optional[Sequence[torch.distributed.ProcessGroup]] = None,
-        aux_loss_scale_num_tokens: Optional[Union[int, torch.Tensor]] = None,
-        aux_loss_log_scale: float = 1.0,
-        aux_loss_grad_scale: float = 1.0,
-    ):
         # When using repeated MTP layers, the loss is counted "mtp_num_layers" times.
         # To avoid accumulating the load balancing loss multiple times, we scale it by
         # 1/mtp_num_layers so the total loss is correct.
@@ -984,7 +766,7 @@ class TopKRouter(Router):
 
         layer_number = self._get_metric_layer_number()
 
-        metric_value = aux_loss * aux_loss_log_scale / aux_loss_coeff
+        metric_value = aux_loss / aux_loss_coeff
         if aux_loss_logging_reduce_groups is not None:
             metric_value = metric_value.detach().clone()
             for group in aux_loss_logging_reduce_groups:
@@ -999,7 +781,6 @@ class TopKRouter(Router):
             avg_group=avg_group,
             needs_dp_avg=needs_dp_avg,
         )
-        scaled_aux_loss = aux_loss * aux_loss_grad_scale
         if self.calculate_per_token_loss:
             # Finalize-model-grads divides by the global valid-token count. Weight
             # each aux-loss domain by its exact reduced token count; local_count *
@@ -1023,8 +804,12 @@ class TopKRouter(Router):
                     aux_loss_scale_reduce_groups = (reduce_group,)
                 for group in aux_loss_scale_reduce_groups:
                     torch.distributed.all_reduce(aux_loss_scale_num_tokens, group=group)
-            scaled_aux_loss = scaled_aux_loss * aux_loss_scale_num_tokens
-        return scaled_aux_loss
+            activation = MoEAuxLossAutoScaler.apply(
+                activation, aux_loss * aux_loss_scale_num_tokens
+            )
+        else:
+            activation = MoEAuxLossAutoScaler.apply(activation, aux_loss)
+        return activation
 
     def _get_metric_layer_number(self) -> int:
         """Map an internal hybrid layer to its enclosing model/MTP metric slot."""
@@ -1331,25 +1116,9 @@ class TopKRouter(Router):
                 pad_to_capacity=self.config.moe_pad_expert_input_to_capacity,
             )
 
-        aux_loss_enabled = not self.is_hash_layer and self.is_aux_loss_enabled()
-        if (
-            self.training
-            and self.config.enable_chunkpipe
-            and self.config.chunkpipe_forward
-            and aux_loss_enabled
-        ):
-            with torch.no_grad():
-                routing_map_for_accumulation, _ = compute_routing_scores_for_aux_loss(
-                    logits,
-                    self.topk,
-                    self.score_function,
-                    fused=self.config.moe_router_aux_loss_fusion,
-                    padding_mask=padding_mask,
-                )
-            self._accumulate_chunkpipe_tokens_per_expert(routing_map_for_accumulation, seq_length)
-
         # Reuse the unbiased aux-loss routing calculation for due router diagnostics.
         # Hash assignments come from tid2eid, so learned-routing aux losses do not apply.
+        aux_loss_enabled = not self.is_hash_layer and self.is_aux_loss_enabled()
         apply_aux_loss = torch.is_grad_enabled() and aux_loss_enabled
         compute_aux_inputs = self.training and (observe_router_diagnostics or apply_aux_loss)
         if compute_aux_inputs:
@@ -1424,20 +1193,6 @@ class TopKRouter(Router):
                     routing_map_for_aux_loss,
                     with_padding_mask=padding_mask is not None,
                 )
-                if self.config.enable_chunkpipe:
-                    chunk_index, effective_group, microbatch_key = self._get_chunkpipe_group_state(
-                        forward=self.config.chunkpipe_forward
-                    )
-                    completed_forward_only_group = (
-                        self.config.chunkpipe_forward
-                        and chunk_index == effective_group - 1
-                        and self.config.keep_activations_chunks >= effective_group
-                    )
-                    completed_recomputed_group = (
-                        not self.config.chunkpipe_forward and chunk_index == 0
-                    )
-                    if completed_forward_only_group or completed_recomputed_group:
-                        self._discard_chunkpipe_tokens_per_expert(microbatch_key)
 
         # Optionally apply expert bias
         self._apply_expert_bias(routing_map, padding_mask=padding_mask)

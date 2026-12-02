@@ -43,6 +43,7 @@ def build_mtp_layer_callables(layer):
         combine_forward,
         post_combine_forward,
         _,
+        post_attention_forward,
     ) = forward_funcs
     assert is_moe, "MTP layer in a2a overlap only supports MoE layer for now."
 
@@ -148,6 +149,11 @@ def build_mtp_layer_callables(layer):
         combine_func,
         post_combine_func,
         mtp_post_process_func,
+        (
+            partial(rng_context_wrapper, post_attention_forward)
+            if post_attention_forward is not None
+            else None
+        ),
     ]
     pre_dispatch_bwd = backward_dw["pre_dispatch_computation"]
     if isinstance(pre_dispatch_bwd, list):
