@@ -485,6 +485,25 @@ class OptimizerConfig:
 
         if (
             self.optimizer_cpu_offload
+            and self.fp8_param_gather
+            and not self.use_precision_aware_optimizer_no_fp8_or_ds_fp8
+        ):
+            raise ValueError(
+                "optimizer_cpu_offload requires a supported FP8/CPU-offload "
+                "configuration (delayed recipe, or blockwise with full offload)."
+            )
+
+        if not self.optimizer_cpu_offload and (
+            self.optimizer_offload_grad_streaming
+            or self.optimizer_cpu_offload_contiguous_state
+        ):
+            raise ValueError(
+                "optimizer_offload_grad_streaming and "
+                "optimizer_cpu_offload_contiguous_state require optimizer_cpu_offload=True."
+            )
+
+        if (
+            self.optimizer_cpu_offload
             and self.optimizer == 'adam'
             and self.use_deepspeed_cpu_adam
             and (

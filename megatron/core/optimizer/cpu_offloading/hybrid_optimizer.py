@@ -947,6 +947,7 @@ class HybridDeviceOptimizer(torch.optim.Optimizer):
                 param.grad = torch.randn_like(param)
             optimizer.step()
             optimizer.zero_grad(set_to_none=True)
+        self._sync_sub_optimizers_state_to_hdo()
         self.zero_grad()
 
     @property
