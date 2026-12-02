@@ -153,12 +153,13 @@ class LanguageModule(MegatronModule):
                 hidden,
                 weight,
                 labels_sb,
-                tp_group=self.pg_collection.tp,
+                tp_group=self.tp_group,
                 sequence_parallel=sequence_parallel_enabled,
                 reduction=reduction,
                 ignore_index=ignore_index,
             )
-            loss = loss.view_as(labels_sb).transpose(0, 1).contiguous()
+            if reduction == "none":
+                loss = loss.view_as(labels_sb).transpose(0, 1).contiguous()
             return loss
 
         assert column_parallel_linear is not None, (
