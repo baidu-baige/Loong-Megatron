@@ -524,7 +524,7 @@ class TransformerConfig(ModelParallelConfig):
     """size for each chunk"""
 
     chunk_num_per_seq: int = 0
-    """number of chunks per sequence, calculated as seq_length // chunksize"""
+    """Maximum number of chunks per sequence, including any partial final SFT chunk."""
 
     chunk_sizes: Optional[list] = None
     """per-chunk token counts. In uniform mode this is [chunksize] * chunk_num_per_seq;
@@ -533,7 +533,7 @@ class TransformerConfig(ModelParallelConfig):
 
     cu_chunks: Optional[list] = None
     """prefix-sum of chunk_sizes, length chunk_num_per_seq + 1. cu_chunks[k] is the
-    start token index of chunk k; cu_chunks[-1] == seq_length. Replaces `k * chunksize`."""
+    start token index of chunk k. The final offset includes any SFT tail padding."""
 
     max_chunk_size: int = 0
     """max(chunk_sizes). Used to size chunk KV/indexer caches with uniform slots."""
@@ -570,6 +570,9 @@ class TransformerConfig(ModelParallelConfig):
     sft_chunkpipe_mode: bool = False
     """Whether chunkpipe is running in SFT mode (dynamic group_size).
     Enabled when training_phase == 'sft' and enable_chunkpipe is True."""
+
+    chunkpipe_num_microbatches: int = 0
+    """Number of chunk microbatches per rank per iteration, used to size the SFT VPP KV cache."""
 
 
     ####################

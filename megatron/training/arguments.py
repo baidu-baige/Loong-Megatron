@@ -1301,11 +1301,12 @@ def validate_args(args, defaults={}):
             # Pretrain requires seq_length to be exactly covered by uniform chunks.
             if args.training_phase != "sft" and args.seq_length % args.chunksize != 0:
                 raise RuntimeError('seq_length is not divided by chunksize.')
-            args.chunk_num_per_seq = args.seq_length // args.chunksize
+            # The SFT collator pads a partial final chunk to the full chunk width.
+            args.chunk_num_per_seq = (args.seq_length + args.chunksize - 1) // args.chunksize
             args.chunk_sizes = [args.chunksize] * args.chunk_num_per_seq
 
         # Prefix-sum offsets: cu_chunks[k] is the start token index of chunk k,
-        # cu_chunks[-1] == seq_length. Replaces all `k * chunksize` arithmetic.
+        # cu_chunks[-1] includes any padding in the last SFT chunk.
         cu = [0]
         for s in args.chunk_sizes:
             cu.append(cu[-1] + s)
@@ -1395,10 +1396,6 @@ def validate_args(args, defaults={}):
         # Set sft_chunkpipe_mode to True when training_phase is 'sft'
         args.sft_chunkpipe_mode = (args.training_phase == "sft")
 
-        # Compute total chunk-level microbatches per step for KV cache sizing.
-        if args.sft_chunkpipe_mode:
-            args.chunkpipe_num_microbatches = args.global_batch_size // (
-                args.micro_batch_size * args.data_parallel_size)
         # SFT chunkpipe requires GBS large enough to fit a complete group (one sequence's
         # worth of chunks) within a single training iteration, because KV cache cannot be
         # preserved across iteration boundaries.
@@ -1417,15 +1414,16 @@ def validate_args(args, defaults={}):
         # Example: GBS=1, MBS=1, DP=1, chunk_num_per_seq=4
         #   → auto-inflated to GBS=4 (4 chunks = 1 complete sequence of 4 chunks)
         if args.sft_chunkpipe_mode:
-            dp_size = args.data_parallel_size if hasattr(args, 'data_parallel_size') else 1
-            actual_num_microbatches = args.global_batch_size // (args.micro_batch_size * dp_size)
-            if actual_num_microbatches < args.chunk_num_per_seq:
-                args.global_batch_size = args.chunk_num_per_seq * args.micro_batch_size * dp_size
+            samples_per_microbatch = args.micro_batch_size * args.data_parallel_size
+            min_global_batch_size = args.chunk_num_per_seq * samples_per_microbatch
+            if args.global_batch_size < min_global_batch_size:
+                args.global_batch_size = min_global_batch_size
                 print(f'[SFT ChunkPipe] global_batch_size auto-inflated from user setting to '
                       f'{args.global_batch_size} to fit chunk_num_per_seq={args.chunk_num_per_seq} chunks '
                       f'per iteration. This does not increase peak memory.')
+            # Size the VPP KV cache for the effective batch, including the tail chunk.
+            args.chunkpipe_num_microbatches = args.global_batch_size // samples_per_microbatch
 
- 
         if args.chunk_num_per_seq < args.keep_activations_chunks:
             raise RuntimeError('num chunks to keep activations cannot larger than num chunks.')
 
