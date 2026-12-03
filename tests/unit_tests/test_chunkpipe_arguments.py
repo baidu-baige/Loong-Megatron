@@ -24,11 +24,7 @@ def chunkpipe_args(monkeypatch):
 
 @pytest.mark.parametrize(
     "seq_length, global_batch_size, expected_offsets, expected_microbatches",
-    [
-        (2049, 1, [0, 1024, 2048, 3072], 3),
-        (512, 1, [0, 1024], 1),
-        (2048, 8, [0, 1024, 2048], 8),
-    ],
+    [(2049, 1, [0, 1024, 2048, 3072], 3), (512, 1, [0, 1024], 1), (2048, 8, [0, 1024, 2048], 8)],
 )
 def test_sft_chunkpipe_geometry(
     chunkpipe_args, seq_length, global_batch_size, expected_offsets, expected_microbatches
