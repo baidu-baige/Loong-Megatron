@@ -86,6 +86,13 @@ class TransformerConfig(ModelParallelConfig):
     which serves as an additional training objective.
     """
 
+    mtp_loss_scaling_factor_decay_ratio: Optional[float] = field(
+        default=None, kw_only=True, metadata={"argparse_meta": {"default": 1.0}}
+    )
+    """Legacy MTP decay-ratio configuration retained for downstream callers.
+    Megatron does not apply it to the MTP loss.
+    """
+
     mtp_use_repeated_layer: bool = False
     """Use a single MTP layer repeatedly instead of multiple separate layers."""
 
