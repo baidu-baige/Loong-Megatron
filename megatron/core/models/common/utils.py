@@ -92,10 +92,15 @@ def should_free_input(name, is_moe, config, num_local_experts):
         # directly passed to GroupedGemm and should be saved for backward pass.
         free_mlp = num_local_experts > 1 or config.moe_token_dispatcher_type != "alltoall"
         free_mlp = free_mlp and not (enable_hybridep or enable_ncclep)
+    if "a2a_overlap_mlp" in (config.recompute_modules or []):
+        # The checkpointed expert region saves the dispatched tokens for its backward
+        # recompute, so releasing the mlp node input would invalidate that saved tensor.
+        free_mlp = False
 
     free_input_nodes = {
         "mlp": free_mlp,
         "moe_combine": True,
+        "post_combine": enable_deepep or enable_hybridep or enable_ncclep,
         # For non-DeepEP/HybridEP/NCCL-EP dispatcher mode, the input is the un-dispatched
         # tokens and probs before dispatch A2A and it's not needed anymore after the
         # forward pass. For DeepEP, HybridEP, and NCCL EP dispatcher mode, they are all
@@ -377,6 +382,28 @@ class TransformerLayerNode(ScheduleNode):
         self.submodule = None
 
 
+class MoEExpertBackwardDW:
+    """Delayed weight gradients for experts executed in the MoE MLP node."""
+
+    def __init__(self, moe, include_shared: bool):
+        self.moe = moe
+        self.include_shared = include_shared
+
+    def backward_dw(self):
+        """Compute routed wgrad, followed by shared wgrad if this node owns it."""
+        self.moe.backward_dw()
+        if self.include_shared:
+            self.moe.shared_experts.backward_dw()
+
+    def parameters(self):
+        """Yield parameters whose delayed work runs in this node."""
+        yield from self.moe.experts.parameters()
+        if self.moe.config.moe_latent_size:
+            yield from self.moe.fc2_latent_proj.parameters()
+        if self.include_shared:
+            yield from self.moe.shared_experts.parameters()
+
+
 class _BackwardDWWrapper:
     """Backward weight-gradient wrapper for a transformer pre-dispatch slot.
 
@@ -388,7 +415,7 @@ class _BackwardDWWrapper:
     enabled.
     """
 
-    def __init__(self, layer):
+    def __init__(self, layer, shared_experts_in_mlp: bool = False):
         assert isinstance(
             layer, GraphableMegatronModule
         ), "cuda graphed ep overlap only supports GraphableMegatronModule."
@@ -399,14 +426,16 @@ class _BackwardDWWrapper:
         self.graphed_backward_dw_callable = None
         self.attn_dw_callable = layer.self_attention.backward_dw
         self.submodules = [layer.self_attention]
-        if layer.is_moe_layer:
+        self.shared_expert_dw_callable = None
+        if layer.is_moe_layer and not shared_experts_in_mlp:
             self.shared_expert_dw_callable = partial(
                 layer.mlp.backward_dw, routed_experts=False, shared_experts=True
             )
             if layer.mlp.use_shared_expert:
                 self.submodules.append(layer.mlp.shared_experts)
-        else:
-            self.shared_expert_dw_callable = None
+        elif shared_experts_in_mlp and layer.config.moe_latent_size:
+            self.shared_expert_dw_callable = layer.mlp.fc1_latent_proj.backward_dw
+            self.submodules.append(layer.mlp.fc1_latent_proj)
         self.cuda_graph_modules = layer.config.cuda_graph_modules
 
     def backward_dw(self):

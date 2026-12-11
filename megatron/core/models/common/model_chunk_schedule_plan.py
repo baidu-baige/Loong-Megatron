@@ -1,5 +1,6 @@
 # Copyright (c) 2025, NVIDIA CORPORATION. All rights reserved.
 
+import os
 from typing import Any, Callable, Optional
 
 import torch
@@ -35,10 +36,13 @@ class TransformerLayerSchedulePlan:
 
     layer (TransformerLayerSchedulePlan)
     ├── pre_dispatch_computation (TransformerLayerNode):
-    │     attention -> layernorm -> router -> dispatch preprocess
+    │     attention (also includes post-attention work in the fused TE path)
+    ├── post_attention_computation (optional TransformerLayerNode):
+    │     layernorm -> router -> dispatch preprocess
     ├── moe_dispatch (TransformerLayerNode): dispatch All2All
     ├── mlp (TransformerLayerNode): mlp module
     ├── moe_combine (TransformerLayerNode): combine All2All
+    ├── post_combine (TransformerLayerNode): combine postprocess -> mlp_bda
     └── mtp_post_process (PostProcessNode): mtp post process
 
     Note that MTP layer has the same operation and execution order with TransformerLayer regarding
@@ -51,9 +55,11 @@ class TransformerLayerSchedulePlan:
     """
 
     pre_dispatch_computation = None
+    post_attention_computation = None
     moe_dispatch = None
     mlp = None
     moe_combine = None
+    post_combine = None
     mtp_post_process = None
 
     def __init__(self, layer, event, chunk_state, comp_stream, comm_stream, extra_args={}):
@@ -90,6 +96,7 @@ class TransformerLayerSchedulePlan:
         if hasattr(self, 'pre_dispatch_computation') and self.pre_dispatch_computation is not None:
             del self.pre_dispatch_computation
             self.pre_dispatch_computation = None
+        self.post_attention_computation = None
         if hasattr(self, 'moe_dispatch') and self.moe_dispatch is not None:
             del self.moe_dispatch
             self.moe_dispatch = None
@@ -99,6 +106,9 @@ class TransformerLayerSchedulePlan:
         if hasattr(self, 'moe_combine') and self.moe_combine is not None:
             del self.moe_combine
             self.moe_combine = None
+        if hasattr(self, 'post_combine') and self.post_combine is not None:
+            del self.post_combine
+            self.post_combine = None
         if hasattr(self, 'mtp_post_process') and self.mtp_post_process is not None:
             del self.mtp_post_process
             self.mtp_post_process = None
@@ -111,8 +121,8 @@ class TransformerLayerSchedulePlan:
     def _build_callable_nodes(self, event, comp_stream, comm_stream, extra_args):
         """
         Builds the callable nodes for the transformer/mtp layer:
-            pre_dispatch_computation, moe_dispatch, mlp, moe_combine,
-            and mtp_post_process.
+            pre_dispatch_computation, optional post_attention_computation,
+            moe_dispatch, mlp, moe_combine, post_combine, and mtp_post_process.
         """
         from megatron.core.models.common.fine_grained_callables import (
             build_layer_callables,
@@ -151,7 +161,9 @@ class TransformerLayerSchedulePlan:
             moe_dispatch_module,
             mlp_module,
             moe_combine_module,
+            post_combine_module,
             mtp_post_process_module,
+            post_attention_module,
         ) = fwd_callables
 
         # Create nodes for different operations in the layer
@@ -159,13 +171,20 @@ class TransformerLayerSchedulePlan:
         self.pre_dispatch_computation = create_node(
             comp_stream, pre_dispatch_module, "pre_dispatch_computation"
         )
+        self.post_attention_computation = (
+            create_node(comp_stream, post_attention_module, "post_attention_computation")
+            if post_attention_module is not None
+            else None
+        )
         self.mlp = create_node(comp_stream, mlp_module, "mlp")
         if is_moe:
             self.moe_dispatch = create_node(comm_stream, moe_dispatch_module, "moe_dispatch")
             self.moe_combine = create_node(comm_stream, moe_combine_module, "moe_combine")
+            self.post_combine = create_node(comp_stream, post_combine_module, "post_combine")
         else:
             self.moe_dispatch = NoopScheduleNode()
             self.moe_combine = NoopScheduleNode()
+            self.post_combine = NoopScheduleNode()
 
         if is_mtp:
             self.mtp_post_process = create_node(
@@ -213,7 +232,7 @@ class TransformerLayerSchedulePlan:
         if isinstance(self.moe_combine, NoopScheduleNode):
             last_fwd_node = self.mlp
         else:
-            last_fwd_node = self.moe_combine
+            last_fwd_node = self.post_combine
 
         # After the last forward op, release forward-pass params.
         last_fwd_node.set_post_forward_hook(lambda: post_forward_hook(hook_module))
@@ -230,11 +249,10 @@ class TransformerLayerSchedulePlan:
         (dispatch or combine) of one with the computations (pre_dispatch or mlp) of the other
         to maximize parallelism and efficiency.
 
-        When f_layer and b_layer are not None, forward and backward pass are overlapped as follows:
-        comm_stream: combine_bwd       | dispatch_fwd->dispatch_bwd  | combine_fwd
-        comp_stream: pre_dispatch_fwd  | mlp_bwd->mlp_bwd_dw->mlp_fwd| pre_dispatch_bwd
-        For MTP, mtp_post_process_fwd is executed after the combine_fwd in the comp_stream,
-        and mtp_post_process_bwd is executed before the combine_bwd in the comp_stream.
+        Forward dispatch leads backward MLP only when CUDA_DEVICE_MAX_CONNECTIONS is "1".
+        In the default split schedule, backward post-attention runs after forward combine
+        and delayed MLP wgrad. Backward attention runs after forward post-combine and MTP,
+        or in the chunk tail for the last backward layer.
 
         Args:
             f_layer (TransformerLayerSchedulePlan): Forward layer (for current microbatch)
@@ -250,24 +268,38 @@ class TransformerLayerSchedulePlan:
 
         if b_layer is not None:
             b_grad = b_layer.mtp_post_process.backward(b_grad)
+            b_grad = b_layer.post_combine.backward(b_grad)
             b_grad = b_layer.moe_combine.backward(b_grad)
 
         if f_layer is not None:
             with f_layer.get_low_precision_context():
                 f_input = f_layer.pre_dispatch_computation.forward(f_input)
+                if f_layer.post_attention_computation is not None:
+                    f_input = f_layer.post_attention_computation.forward(f_input)
 
-        if b_layer is not None:
-            b_grad = b_layer.mlp.backward(b_grad)
-
-        if f_layer is not None:
+        early_comm_launch = os.environ.get("CUDA_DEVICE_MAX_CONNECTIONS") == "1"
+        if early_comm_launch and f_layer is not None:
             with f_layer.get_low_precision_context():
                 f_input = f_layer.moe_dispatch.forward(f_input)
 
         if b_layer is not None:
-            b_layer.mlp.backward_dw()
+            b_grad = b_layer.mlp.backward(b_grad)
+
+        if not early_comm_launch and f_layer is not None:
+            with f_layer.get_low_precision_context():
+                f_input = f_layer.moe_dispatch.forward(f_input)
+
+        if b_layer is not None:
             b_grad = b_layer.moe_dispatch.backward(b_grad)
 
-        if b_layer is not None and b_layer.config.ep_overlap_early_attn_memory_release:
+        early_attn_release = (
+            b_layer is not None
+            and not is_last_layer_in_bwd
+            and b_layer.config.ep_overlap_early_attn_memory_release
+        )
+        if early_attn_release:
+            if b_layer.post_attention_computation is not None:
+                b_grad = b_layer.post_attention_computation.backward(b_grad)
             b_grad = b_layer.pre_dispatch_computation.backward(b_grad)
 
         if f_layer is not None:
@@ -278,8 +310,17 @@ class TransformerLayerSchedulePlan:
             with f_layer.get_low_precision_context():
                 f_input = f_layer.moe_combine.forward(f_input)
 
-        if b_layer is not None and not b_layer.config.ep_overlap_early_attn_memory_release:
-            b_grad = b_layer.pre_dispatch_computation.backward(b_grad)
+        if b_layer is not None:
+            b_layer.mlp.backward_dw()
+            if not early_attn_release:
+                if b_layer.post_attention_computation is not None:
+                    b_grad = b_layer.post_attention_computation.backward(b_grad)
+                elif not is_last_layer_in_bwd:
+                    b_grad = b_layer.pre_dispatch_computation.backward(b_grad)
+
+        if f_layer is not None:
+            with f_layer.get_low_precision_context():
+                f_input = f_layer.post_combine.forward(f_input)
 
         if f_layer is not None:
             with f_layer.get_low_precision_context():
@@ -288,6 +329,9 @@ class TransformerLayerSchedulePlan:
         # Delay the last pre_dispatch_computation wgrad in backward pass (wgrad
         # of the first layer) for overlapping with the p2p comm.
         if b_layer is not None and not is_last_layer_in_bwd:
+            if b_layer.post_attention_computation is not None and not early_attn_release:
+                with b_layer.get_low_precision_context():
+                    b_grad = b_layer.pre_dispatch_computation.backward(b_grad)
             b_layer.pre_dispatch_computation.backward_dw()
 
         return f_input, b_grad
@@ -614,6 +658,13 @@ class TransformerModelChunkSchedulePlan(AbstractSchedulePlan):
             with torch.cuda.stream(get_comm_stream()):
                 f_schedule_plan.wait_current_stream()
                 post_forward(f_input, f_schedule_plan.vp_stage)
+
+        # Delay the last pre_dispatch_computation backward pass so its attention
+        # computation overlaps the forward P2P communication.
+        if b_num_layers > 0:
+            assert b_layer is not None
+            with b_layer.get_low_precision_context():
+                b_grad = b_layer.pre_dispatch_computation.backward(b_grad)
 
         # post_backward()/send_backward_recv_backward() is running in the computation stream,
         # so the p2p comm could be overlapped with the wgrad of pre_dispatch backward

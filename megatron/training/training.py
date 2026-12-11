@@ -128,6 +128,7 @@ from megatron.core.transformer.experimental_attention_variant.dsa import DSAInde
 from megatron.core.transformer.module import Float16Module, apply_fp32_param_patterns
 from megatron.core.transformer.moe import upcycling_utils
 from megatron.core.transformer.moe.moe_logging import get_moe_metrics_tracker
+from megatron.core.transformer.moe.moe_utils import echo_log_step
 from megatron.core.transformer.moe.paged_stash import PagedStashRunner
 from megatron.core.transformer.moe.router_trace import get_moe_router_tracer, init_moe_router_tracer
 from megatron.core.transformer.multi_token_prediction import MTPLossLoggingHelper
@@ -3443,7 +3444,10 @@ def train_step(forward_step_func, data_iterator, model, optimizer, opt_param_sch
             span_cm("megatron.train.iteration.forward_backward", tracer=_otel_step_tracer, num_microbatches=scheduled_num_microbatches)
             if _otel_sg_enabled('forward_backward') and _otel_step_tracer is not None else nullcontext()
         )
-        with grad_context, _fb_cm:
+        echo_log_context = (
+            echo_log_step(iteration) if args.moe_echo_log_file is not None else nullcontext()
+        )
+        with grad_context, _fb_cm, echo_log_context:
             losses_reduced = forward_backward_func(
                 forward_step_func=forward_step_func,
                 data_iterator=data_iterator,
@@ -3956,6 +3960,13 @@ def training_log(
             pg_collection=pg_collection,
             total_loss_dict=total_loss_dict,
         )
+        if args.moe_echo_dump_dir is not None:
+            from megatron.core.transformer.moe.moe_utils import GLOBAL_MOE_ROUTING_TRACKER
+
+            GLOBAL_MOE_ROUTING_TRACKER.dump_data(
+                os.path.join(args.moe_echo_dump_dir, f"iter_{iteration}")
+            )
+            GLOBAL_MOE_ROUTING_TRACKER.clear_data()
 
     # Log MTP metrics.
     if args.mtp_num_layers is not None:
@@ -5749,7 +5760,12 @@ def evaluate(
     if eval_iters is None:
         eval_iters = args.eval_iters
 
-    with torch.no_grad():
+    echo_log_context = (
+        echo_log_step(getattr(args, 'curr_iteration', None))
+        if args.moe_echo_log_file is not None
+        else nullcontext()
+    )
+    with torch.no_grad(), echo_log_context:
         iteration = 0
         if verbose:
             print_rank_0(f'Evaluating on {eval_iters * eval_batch_size} samples')

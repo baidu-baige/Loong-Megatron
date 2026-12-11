@@ -1336,6 +1336,21 @@ def validate_args(args, defaults={}):
             'recompute method is not yet supported for ' \
             'selective recomputing granularity'
 
+    if args.custom_pipeline_recompute_layers is not None:
+        assert args.recompute_granularity == 'full', \
+            'custom-pipeline-recompute-layers requires recompute-granularity full'
+        if isinstance(args.custom_pipeline_recompute_layers, str):
+            args.custom_pipeline_recompute_layers = [
+                int(value) for value in args.custom_pipeline_recompute_layers.split(',')
+            ]
+        assert (
+            len(args.custom_pipeline_recompute_layers)
+            == args.pipeline_model_parallel_size
+        ), (
+            'the number of elements in --custom-pipeline-recompute-layers must equal '
+            f'pipeline size {args.pipeline_model_parallel_size}'
+        )
+
     # disable sequence parallelism when tp=1
     # to avoid change in numerics when
     # sequence_parallelism is enabled.
@@ -2351,6 +2366,7 @@ def _add_network_size_args(parser):
         "embedding_init_method",
         "activation_func",
         "experimental_attention_variant_loss_scale_func",
+        "micro_batch_size",
         # types affect docstring
         "pipeline_model_parallel_layout",
         "window_size",
