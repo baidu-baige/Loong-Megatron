@@ -6,7 +6,6 @@ import torch
 from torch import Tensor
 
 from megatron.core.dist_checkpointing.mapping import ShardedStateDict
-from megatron.core.fusions.fused_linear_cross_entropy import linear_cross_entropy
 from megatron.core.models.backends import (
     backend_slot,
     get_backend_from_config,
@@ -20,6 +19,7 @@ from megatron.core.pipeline_parallel.utils import (
 )
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.transformer.cuda_graphs import CudaGraphManager
+from megatron.core.transformer.linear_cross_entropy import compute_linear_cross_entropy
 from megatron.core.transformer.module import MegatronModule
 from megatron.core.transformer.multi_token_prediction import tie_word_embeddings_state_dict
 from megatron.core.transformer.transformer_config import TransformerConfig
@@ -147,20 +147,15 @@ class LanguageModule(MegatronModule):
             assert labels is not None, (
                 "labels cannot be None when using fused linear cross entropy."
             )
-            # [b s] => [s b]
-            labels_sb = labels.transpose(0, 1).contiguous()
-            loss = linear_cross_entropy(
+            return compute_linear_cross_entropy(
                 hidden,
                 weight,
-                labels_sb,
-                tp_group=self.tp_group,
-                sequence_parallel=sequence_parallel_enabled,
-                reduction=reduction,
-                ignore_index=ignore_index,
+                labels,
+                self.tp_group,
+                sequence_parallel_enabled,
+                reduction,
+                ignore_index,
             )
-            if reduction == "none":
-                loss = loss.view_as(labels_sb).transpose(0, 1).contiguous()
-            return loss
 
         assert column_parallel_linear is not None, (
             "column_parallel_linear cannot be None when not using fused linear cross entropy."

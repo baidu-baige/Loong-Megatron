@@ -28,6 +28,7 @@ from megatron.core.tensor_observation import observe_tensor
 from megatron.core.tensor_parallel import gather_from_sequence_parallel_region
 from megatron.core.transformer import TransformerConfig
 from megatron.core.transformer.enums import InferenceCudaGraphScope, ModelType
+from megatron.core.transformer.linear_cross_entropy import LinearCrossEntropyModule
 from megatron.core.transformer.module import GraphableMegatronModule
 from megatron.core.transformer.moe.paged_stash import paged_stash_init_chunk_handler
 from megatron.core.transformer.multi_token_prediction import (
@@ -432,7 +433,12 @@ class HybridModel(LanguageModule, GraphableMegatronModule):
 
         # Output
         if post_process or self.mtp_process:
-            self.output_layer = tensor_parallel.ColumnParallelLinear(
+            output_layer_cls = (
+                LinearCrossEntropyModule
+                if self.vocab_parallel_cross_entropy is None
+                else tensor_parallel.ColumnParallelLinear
+            )
+            self.output_layer = output_layer_cls(
                 config.hidden_size,
                 self.vocab_size,
                 config=config,
@@ -820,6 +826,12 @@ class HybridModel(LanguageModule, GraphableMegatronModule):
                     main_hidden_states=hidden_states,
                 )
         sequence_parallel_override = False
+        if labels is not None and self.vocab_parallel_cross_entropy is None:
+            # The bias-free fused head applies muP scaling before the projection.
+            return self.output_layer(
+                self._scale_logits(hidden_states), weight=output_weight, labels=labels
+            )
+
         if (
             in_inference_mode
             and inference_context is not None

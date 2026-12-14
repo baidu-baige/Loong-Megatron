@@ -32,6 +32,7 @@ from megatron.core.quantization.utils import get_quant_config_or_none
 from megatron.core.tensor_observation import observe_tensor
 from megatron.core.tensor_parallel import gather_from_sequence_parallel_region
 from megatron.core.transformer.enums import InferenceCudaGraphScope, ModelType
+from megatron.core.transformer.linear_cross_entropy import LinearCrossEntropyModule
 from megatron.core.transformer.module import GraphableMegatronModule
 from megatron.core.transformer.moe.paged_stash import paged_stash_init_chunk_handler
 from megatron.core.transformer.multi_token_prediction import (
@@ -310,6 +311,12 @@ class GPTModel(LanguageModule, GraphableMegatronModule):
                 if is_mxfp8_output_proj_active(config)
                 else tensor_parallel.ColumnParallelLinear
             )
+            if self.vocab_parallel_cross_entropy is None:
+                if self.config.defer_embedding_wgrad_compute or is_mxfp8_output_proj_active(config):
+                    raise ValueError(
+                        "Linear CE cannot defer embedding wgrad or use MXFP8 output projection."
+                    )
+                output_layer_cls = LinearCrossEntropyModule
             self.output_layer = output_layer_cls(
                 config.hidden_size,
                 self.vocab_size,
@@ -832,6 +839,12 @@ class GPTModel(LanguageModule, GraphableMegatronModule):
                 compute_language_model_loss=self.compute_language_model_loss,
                 scale_logits=self._scale_logits,
                 config=self.config,
+            )
+
+        if labels is not None and self.vocab_parallel_cross_entropy is None:
+            # The bias-free fused head applies muP scaling before the projection.
+            return self.output_layer(
+                self._scale_logits(hidden_states), weight=output_weight, labels=labels
             )
 
         if (

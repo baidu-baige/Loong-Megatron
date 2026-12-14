@@ -107,6 +107,7 @@ def forward(
     reduction: typing.Literal["none", "sum", "mean"] = "mean",
     ignore_index: int = -100,
     sequence_parallel: bool = False,
+    predictions: typing.Optional[torch.Tensor] = None,
 ) -> typing.Tuple[
     torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, int, int, torch.Tensor
 ]:
@@ -161,6 +162,8 @@ def forward(
         sequence_parallel: If ``True``, ``hidden`` is a local shard and an
             all-gather is performed before the matmul.
 
+        predictions: Optional flat int64 output buffer for MTP vocabulary predictions.
+
     Returns:
         Tuple of seven elements saved for backward:
 
@@ -178,7 +181,11 @@ def forward(
     tp_world_size = 1 if tp_group is None else dist.get_world_size(tp_group)
     in_tp_mode = (tp_group is not None) and (tp_world_size > 1)
 
-    # ---- input validation (mirrors blackwell/entry.py) ----
+    # Fail before a bad target can silently contribute logsumexp with a zero target logit.
+    if labels.dtype not in (torch.int32, torch.int64):
+        raise TypeError("Linear cross entropy requires int32 or int64 labels.")
+    if min(_get_config().fwd_vocab_per_split, _get_config().bwd_vocab_per_split) <= 0:
+        raise ValueError("Linear cross entropy vocabulary split sizes must be positive.")
     assert hidden.is_cuda and weight.is_cuda and labels.is_cuda
     assert weight.device == hidden.device and labels.device == hidden.device
     assert hidden.dim() in (2, 3)
@@ -218,6 +225,10 @@ def forward(
 
     # ---- valid-token mask & count ----
     valid_mask = labels_view != ignore_index
+    torch._assert_async(
+        (~valid_mask | ((labels_view >= 0) & (labels_view < vocab_size * tp_world_size))).all(),
+        "Linear cross entropy target outside the global vocabulary.",
+    )
     num_valid_tokens = valid_mask.sum().to(torch.int64)
 
     # ---- online-softmax state (float32) ----
@@ -229,7 +240,9 @@ def forward(
     vocab_offset = tp_rank * vocab_size
 
     # ---- pre-allocate reusable buffers ----
-    vocab_per_split = _get_config().fwd_vocab_per_split
+    if predictions is not None:
+        predictions.zero_()
+    vocab_per_split = min(vocab_size, _get_config().fwd_vocab_per_split)
     num_splits = (vocab_size + vocab_per_split - 1) // vocab_per_split
     # bf16 buffer for matmul output (fast tensor-core path)
     matmul_buf = torch.empty(
@@ -261,13 +274,16 @@ def forward(
             & (labels_view < (vocab_offset + v_end))
             & valid_mask
         )
-        if label_in_chunk.any():
-            local_idx = (labels_view - global_v_start).clamp(0, chunk_size - 1)
-            label_rows = row_idx[label_in_chunk]
-            logit_at_label[label_rows] = logits_chunk[label_rows, local_idx[label_in_chunk]]
+        local_idx = (labels_view - global_v_start).clamp(0, chunk_size - 1)
+        logit_at_label = torch.where(
+            label_in_chunk, logits_chunk[row_idx, local_idx], logit_at_label
+        )
 
         # ---- online softmax update (in-place) ----
-        chunk_max = logits_chunk.max(dim=1).values
+        chunk_max, chunk_ids = logits_chunk.max(dim=1)
+        if predictions is not None:
+            # Strict comparison preserves the first (smallest) id on a tie.
+            torch.where(chunk_max > maximum, chunk_ids + global_v_start, predictions, out=predictions)
         new_maximum = torch.maximum(maximum, chunk_max)
 
         logits_chunk.sub_(new_maximum.unsqueeze(1)).exp_()   # exp(logit - new_max)
@@ -280,6 +296,9 @@ def forward(
     if in_tp_mode:
         local_max = maximum.clone()
         dist.all_reduce(maximum, op=dist.ReduceOp.MAX, group=tp_group)
+        if predictions is not None:
+            predictions.masked_fill_(local_max != maximum, tp_world_size * vocab_size)
+            dist.all_reduce(predictions, op=dist.ReduceOp.MIN, group=tp_group)
 
         accumulate.mul_(torch.exp(local_max - maximum))
         dist.all_reduce(accumulate, op=dist.ReduceOp.SUM, group=tp_group)
@@ -427,7 +446,7 @@ def backward(
     d_weight = torch.empty_like(weight)
 
     vocab_offset = tp_rank * vocab_size
-    vocab_per_split = _get_config().bwd_vocab_per_split
+    vocab_per_split = min(vocab_size, _get_config().bwd_vocab_per_split)
     num_splits = (vocab_size + vocab_per_split - 1) // vocab_per_split
 
     # reusable buffers
@@ -471,11 +490,8 @@ def backward(
             & (labels_view < (vocab_offset + v_end))
             & valid_mask
         )
-        if label_in_chunk.any():
-            local_idx = (labels_view - global_v_start).clamp(0, chunk_size - 1)
-            logits_chunk[row_idx[label_in_chunk], local_idx[label_in_chunk]] -= (
-                dlogprobs_per_token[label_in_chunk]
-            )
+        local_idx = (labels_view - global_v_start).clamp(0, chunk_size - 1)
+        logits_chunk[row_idx, local_idx] -= dlogprobs_per_token * label_in_chunk
 
         # cast to hidden dtype into reusable buffer
         _d_logits[:, :chunk_size] = logits_chunk.to(global_hidden.dtype)

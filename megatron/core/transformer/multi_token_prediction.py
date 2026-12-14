@@ -790,14 +790,16 @@ def _vocab_parallel_argmax(
     return winning_rank * vocab_shard_size + winning_local_argmax  # [s, b]
 
 
+@torch.no_grad()
 def _compute_mtp_acceptance_counts(
-    mtp_logits: Tensor,
+    mtp_logits: Optional[Tensor],
     mtp_labels: Tensor,
     loss_mask: Tensor,
     tp_group: Optional[torch.distributed.ProcessGroup] = None,
+    preds: Optional[Tensor] = None,
 ) -> tuple[Tensor, Tensor]:
-    """Compute MTP acceptance correct/total counts."""
-    with torch.no_grad():
+    """Compute acceptance from sharded logits or global predictions from linear CE."""
+    if preds is None:
         if (
             tp_group is None
             and parallel_state.is_initialized()
@@ -814,11 +816,11 @@ def _compute_mtp_acceptance_counts(
         else:
             preds = torch.argmax(mtp_logits, dim=-1)  # [s, b]
 
-        labels_match = mtp_labels.transpose(0, 1).contiguous()  # [b, s] => [s, b]
-        mask_match = loss_mask.transpose(0, 1).contiguous()  # [b, s] => [s, b]
-        valid_positions = mask_match.bool()
-        correct = ((preds == labels_match) & valid_positions).sum().float()
-        total = valid_positions.sum().float()
+    labels_match = mtp_labels.transpose(0, 1).contiguous()  # [b, s] => [s, b]
+    mask_match = loss_mask.transpose(0, 1).contiguous()  # [b, s] => [s, b]
+    valid_positions = mask_match.bool()
+    correct = ((preds == labels_match) & valid_positions).sum().float()
+    total = valid_positions.sum().float()
 
     return correct, total
 
@@ -1186,24 +1188,32 @@ def process_mtp_loss(
         )
         mtp_input_mask = mtp_input_mask.to(dtype=torch.bool)
 
+    fuse_linear = (
+        getattr(config, "cross_entropy_loss_fusion", False)
+        and config.cross_entropy_fusion_impl == "linear"
+    )
     for mtp_layer_number in range(config.mtp_num_layers):
-        mtp_logits, _ = output_layer(
-            hidden_states_list[mtp_layer_number + 1],
-            weight=output_weight,
-            runtime_gather_output=False,
-        )
-        if scale_logits_fn is not None:
-            mtp_logits = scale_logits_fn(mtp_logits)
-        if is_observing_tensor("mtp_logits"):
-            observe_tensor(
-                output_layer,
-                f"mtp_logits.{mtp_layer_number}",
-                "mtp_logits",
-                mtp_logits,
-                tp_shard_dim=-1,
-                sequence_dim=0,
-                batch_dim=1,
+        mtp_hidden = hidden_states_list[mtp_layer_number + 1]
+        mtp_logits = None
+        predictions = None
+        if not fuse_linear:
+            mtp_logits, _ = output_layer(
+                mtp_hidden,
+                weight=output_weight,
+                runtime_gather_output=False,
             )
+            if scale_logits_fn is not None:
+                mtp_logits = scale_logits_fn(mtp_logits)
+            if is_observing_tensor("mtp_logits"):
+                observe_tensor(
+                    output_layer,
+                    f"mtp_logits.{mtp_layer_number}",
+                    "mtp_logits",
+                    mtp_logits,
+                    tp_shard_dim=-1,
+                    sequence_dim=0,
+                    batch_dim=1,
+                )
         if config.attention_cp_layout == "contiguous":
             mtp_labels, loss_mask, mtp_input_mask = roll_contiguous_fields(
                 (mtp_labels, loss_mask, mtp_input_mask), cp_group, packed_seq_params
@@ -1261,7 +1271,18 @@ def process_mtp_loss(
                 # no-mask fast path for all non-multimodal MTP callers.
                 num_tokens = rolled_num_tokens
 
-        mtp_loss = compute_language_model_loss(mtp_labels, mtp_logits)
+        if fuse_linear:
+            if scale_logits_fn is not None:
+                mtp_hidden = scale_logits_fn(mtp_hidden)
+            result = output_layer(
+                mtp_hidden, weight=output_weight, labels=mtp_labels, return_argmax=is_training
+            )
+            if is_training:
+                mtp_loss, predictions = result
+            else:
+                mtp_loss = result
+        else:
+            mtp_loss = compute_language_model_loss(mtp_labels, mtp_logits)
 
         mtp_loss = layer_loss_mask * mtp_loss
 
@@ -1270,7 +1291,7 @@ def process_mtp_loss(
                 torch.sum(mtp_loss) * (num_tokens > 0).to(mtp_loss.dtype)
             ) / num_tokens.clamp(min=1)
             correct, total = _compute_mtp_acceptance_counts(
-                mtp_logits, mtp_labels, layer_loss_mask, tp_group=tp_group
+                mtp_logits, mtp_labels, layer_loss_mask, tp_group=tp_group, preds=predictions
             )
 
             if metric_avg_group is None:
@@ -2701,6 +2722,7 @@ class MultiTokenPredictionBlock(MegatronModule):
             roll_packed_seq_params = packed_seq_params
             if (
                 getattr(self.config, 'sft_chunkpipe_mode', False)
+                and self.config.chunkpipe_current_group_size > 1
                 and full_input_ids is not None
                 and full_input_ids.size(-1) > self.config.chunksize
             ):

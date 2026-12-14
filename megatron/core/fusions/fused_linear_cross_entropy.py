@@ -78,7 +78,8 @@ class LinearCrossEntropy(torch.autograd.Function):
         reduction: typing.Literal["none", "sum", "mean"] = "mean",
         ignore_index: int = -100,
         sequence_parallel: bool = False,
-    ) -> torch.Tensor:
+        return_argmax: bool = False,
+    ) -> typing.Union[torch.Tensor, typing.Tuple[torch.Tensor, torch.Tensor]]:
         """
         The forward pass of the Linear Cross Entropy.
         If tp_group is not None, the weight tensor to each TP rank should be
@@ -92,7 +93,8 @@ class LinearCrossEntropy(torch.autograd.Function):
             @param tp_group: the distributed process group for TP.
             @param reduction: Default to "mean", and can be one of "none", "sum", "mean".
             @param ignore_index: The index to ignore. Default to -100.
-            @param sequence_parallel: Whether to use sequence parallel. Default to False.
+            @param sequence_parallel: Whether to use sequence parallel.
+            @param return_argmax: Also return flat global vocabulary ids for MTP metrics. Default to False.
         Returns:
             @return: logprobs with shape
                 - either (num_tokens,) when reduction is "none"
@@ -165,6 +167,9 @@ class LinearCrossEntropy(torch.autograd.Function):
         ```
         """
         with torch.cuda.nvtx.range("LinearCrossEntropy-forward"):
+            predictions = (
+                labels.new_empty(labels.numel(), dtype=torch.long) if return_argmax else None
+            )
             (
                 logprobs,
                 _maximum,
@@ -174,7 +179,8 @@ class LinearCrossEntropy(torch.autograd.Function):
                 tp_world_size,
                 global_hidden,
             ) = _get_platform().forward_func(
-                hidden, weight, labels, tp_group, reduction, ignore_index, sequence_parallel
+                hidden, weight, labels, tp_group, reduction, ignore_index, sequence_parallel,
+                predictions=predictions,
             )
             ctx.save_for_backward(global_hidden, weight, labels, _maximum, _acc, _num_valid_tokens)
             ctx.tp_group = tp_group
@@ -184,12 +190,16 @@ class LinearCrossEntropy(torch.autograd.Function):
             ctx.tp_world_size = tp_world_size
             ctx.sequence_parallel = sequence_parallel
 
+        if return_argmax:
+            ctx.mark_non_differentiable(predictions)
+            ctx.set_materialize_grads(False)
+            return logprobs, predictions
         return logprobs
 
     @staticmethod
     def backward(
-        ctx, dlogprobs: torch.Tensor
-    ) -> typing.Tuple[torch.Tensor, torch.Tensor, None, None, None, None, None]:
+        ctx, dlogprobs: torch.Tensor, _d_predictions=None
+    ) -> typing.Tuple[torch.Tensor, torch.Tensor, None, None, None, None, None, None]:
         """
         The backward pass of the Linear Cross Entropy.
         Args:
@@ -226,7 +236,7 @@ class LinearCrossEntropy(torch.autograd.Function):
                 sequence_parallel,
             )
 
-        return d_hidden, d_weight, None, None, None, None, None
+        return d_hidden, d_weight, None, None, None, None, None, None
 
 
 def linear_cross_entropy(
@@ -237,12 +247,12 @@ def linear_cross_entropy(
     reduction: typing.Literal["none", "sum", "mean"] = "mean",
     ignore_index: int = -100,
     sequence_parallel: bool = False,
-) -> torch.Tensor:
-    """
-    helper function for linear cross entropy.
-    """
-    _impl = LinearCrossEntropy.apply
-    return _impl(hidden, weight, labels, tp_group, reduction, ignore_index, sequence_parallel)
+    return_argmax: bool = False,
+) -> typing.Union[torch.Tensor, typing.Tuple[torch.Tensor, torch.Tensor]]:
+    """Return the loss and optionally the flat vocabulary predictions."""
+    return LinearCrossEntropy.apply(
+        hidden, weight, labels, tp_group, reduction, ignore_index, sequence_parallel, return_argmax
+    )
 
 
 __all__ = ["linear_cross_entropy", "LinearCrossEntropy"]
