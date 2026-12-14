@@ -13,6 +13,7 @@ from megatron.core.context_parallel import ContextParallelBatch
 from megatron.core.inference.contexts import BaseInferenceContext
 from megatron.core.inference.utils import InferenceMode
 from megatron.core.models.common.embeddings.language_model_embedding import LanguageModelEmbedding
+from megatron.core.models.common.embeddings.rope_utils import get_chunkpipe_rotary_offset
 from megatron.core.models.common.embeddings.rotary_pos_embedding import RotaryEmbedding
 from megatron.core.models.common.embeddings.yarn_rotary_pos_embedding import YarnRotaryEmbedding
 from megatron.core.models.common.language_module.language_module import LanguageModule
@@ -660,6 +661,7 @@ class HybridModel(LanguageModule, GraphableMegatronModule):
             )
             rotary_pos_emb = self.rotary_pos_emb(
                 rotary_seq_len,
+                offset=get_chunkpipe_rotary_offset(self.config),
                 packed_seq=packed_seq_params is not None and packed_seq_params.qkv_format == 'thd',
             )
         elif self.position_embedding_type == 'yarn':
@@ -669,6 +671,7 @@ class HybridModel(LanguageModule, GraphableMegatronModule):
             # YarnRotaryEmbedding.forward returns (emb, mscale); discard mscale here
             rotary_pos_emb, _ = self.rotary_pos_emb(
                 rotary_seq_len,
+                offset=get_chunkpipe_rotary_offset(self.config),
                 packed_seq=packed_seq_params is not None and packed_seq_params.qkv_format == 'thd',
             )
 

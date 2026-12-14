@@ -1903,10 +1903,14 @@ class DSAttention(MegatronModule):
         v_channels: Optional[int] = None,
         cp_comm_type: str = "p2p",
         pg_collection: ProcessGroupCollection = None,
+        is_mtp_layer: bool = False,
     ):
         super().__init__(config=config)
+        if config.enable_chunkpipe:
+            raise NotImplementedError("ChunkPipe with native DSA requires a causal key prefix.")
 
         self.layer_number = layer_number
+        self.loss_layer_number = layer_number + (config.num_layers if is_mtp_layer else 0)
         self.index_topk = self.config.dsa_indexer_topk
         self.index_topk_freq = self.config.dsa_indexer_topk_freq or 1
         self.index_skip_topk_offset = self.config.dsa_indexer_skip_topk_offset or 0
@@ -2428,8 +2432,8 @@ class DSAttention(MegatronModule):
                     raise RuntimeError("Fused DSA attention did not produce a valid indexer loss.")
                 DSAIndexerLossLoggingHelper.save_loss_to_tracker(
                     loss=indexer_loss,
-                    layer_number=self.layer_number,
-                    num_layers=self.config.num_layers,
+                    layer_number=self.loss_layer_number,
+                    num_layers=self.config.num_layers + (self.config.mtp_num_layers or 0),
                     reduce_group=indexer_reduce_group,
                     avg_group=indexer_avg_group,
                 )
@@ -2515,8 +2519,8 @@ class DSAttention(MegatronModule):
             if indexer_loss_coeff > 0:
                 DSAIndexerLossLoggingHelper.save_loss_to_tracker(
                     loss=indexer_loss,
-                    layer_number=self.layer_number,
-                    num_layers=self.config.num_layers,
+                    layer_number=self.loss_layer_number,
+                    num_layers=self.config.num_layers + (self.config.mtp_num_layers or 0),
                     reduce_group=indexer_reduce_group,
                     avg_group=indexer_avg_group,
                 )

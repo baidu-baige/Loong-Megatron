@@ -35,8 +35,9 @@ from megatron.core.tensor_parallel.mappings import (
 )
 from megatron.core.transformer.attention import Attention
 from megatron.core.transformer.enums import AttnMaskType
+from megatron.core.transformer.experimental_attention_variant.dsa import DSAttention
 from megatron.core.transformer.mla_qk_norm_config import QKNormConfigResolver
-from megatron.core.transformer.spec_utils import ModuleSpec, build_module
+from megatron.core.transformer.spec_utils import ModuleSpec, build_module, get_module
 from megatron.core.transformer.transformer_config import MLATransformerConfig
 from megatron.core.utils import deprecate_inference_params, get_pg_size, is_te_min_version
 
@@ -149,6 +150,8 @@ class AbsorbedMLASelfAttention(Attention):
         name: str | None = None,
         is_mtp_layer: bool = False,
     ):
+        if config.enable_chunkpipe:
+            raise NotImplementedError("ChunkPipe with absorbed DSA requires a causal key prefix.")
         if pg_collection is None:
             pg_collection = ProcessGroupCollection.use_mpu_process_groups()
 
@@ -217,6 +220,13 @@ class AbsorbedMLASelfAttention(Attention):
                 "'rope' and 'yarn'"
             )
 
+        core_attention_type = get_module(submodules.core_attention)
+        core_attention_kwargs = (
+            {"is_mtp_layer": True}
+            if is_mtp_layer and isinstance(core_attention_type, type)
+            and issubclass(core_attention_type, DSAttention)
+            else {}
+        )
         self.core_attention = build_module(
             submodules.core_attention,
             config=self.config,
@@ -228,6 +238,7 @@ class AbsorbedMLASelfAttention(Attention):
             v_channels=self.config.kv_lora_rank,
             cp_comm_type=cp_comm_type,
             pg_collection=self.pg_collection,
+            **core_attention_kwargs,
         )
 
         # Output.

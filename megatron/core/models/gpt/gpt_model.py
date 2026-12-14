@@ -17,6 +17,7 @@ from megatron.core.inference.contexts import BaseInferenceContext
 from megatron.core.inference.utils import InferenceMode
 from megatron.core.models.common.embeddings import YarnRotaryEmbedding
 from megatron.core.models.common.embeddings.language_model_embedding import LanguageModelEmbedding
+from megatron.core.models.common.embeddings.rope_utils import get_chunkpipe_rotary_offset
 from megatron.core.models.common.embeddings.rotary_pos_embedding import (
     MultimodalRotaryEmbedding,
     RotaryEmbedding,
@@ -450,6 +451,7 @@ class GPTModel(LanguageModule, GraphableMegatronModule):
                 )
                 rotary_pos_emb = self.rotary_pos_emb(
                     rotary_seq_len,
+                    offset=get_chunkpipe_rotary_offset(self.config),
                     packed_seq=packed_seq_params is not None
                     and packed_seq_params.qkv_format == 'thd',
                     cp_group=packed_seq_params.cp_group if packed_seq_params is not None else None,
@@ -461,6 +463,7 @@ class GPTModel(LanguageModule, GraphableMegatronModule):
                 )
                 rotary_pos_emb, _ = self.rotary_pos_emb(
                     rotary_seq_len,
+                    offset=get_chunkpipe_rotary_offset(self.config),
                     packed_seq=packed_seq_params is not None
                     and packed_seq_params.qkv_format == 'thd',
                     cp_group=packed_seq_params.cp_group if packed_seq_params is not None else None,
