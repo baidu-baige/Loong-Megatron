@@ -29,7 +29,7 @@ from megatron.core.transformer.experimental_attention_variant import (
     dsa_masking,
 )
 from megatron.core.transformer.module import MegatronModule
-from megatron.core.transformer.spec_utils import ModuleSpec, build_module
+from megatron.core.transformer.spec_utils import ModuleSpec, build_module, get_module
 from megatron.core.transformer.transformer_config import TransformerConfig
 from megatron.core.utils import ensure_params_ready, get_pg_size
 
@@ -1874,6 +1874,15 @@ def unfused_dsa_fn(
     if query_was_thd:
         output = output.squeeze(1)
     return output
+
+
+def dsa_mtp_kwargs(core_attention: ModuleSpec | type, is_mtp_layer: bool) -> dict[str, bool]:
+    """Opt only DSA into separate MTP loss slots. Other backends keep their own ABI."""
+    if is_mtp_layer:
+        module = get_module(core_attention)
+        if isinstance(module, type) and issubclass(module, DSAttention):
+            return {"is_mtp_layer": True}
+    return {}
 
 
 class DSAttention(MegatronModule):

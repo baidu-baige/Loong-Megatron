@@ -430,11 +430,26 @@ def forward_step_calc_loss(
             # changes, carry the scale per autograd context instead of via a
             # process-wide scaler hook.
             cp_size_for_scaling = cp_group_size if cp_group_size is not None else 1
-            loss_denominator = (
-                num_microbatches / config.chunk_num_per_seq
-                if config.enable_chunkpipe
-                else num_microbatches
-            )
+            if (
+                scalar_sft_chunkpipe
+                and torch.is_grad_enabled()
+                and getattr(config, "experimental_attention_variant", None) == "dsa"
+                and getattr(config, "experimental_attention_variant_loss_scale_func", None) is None
+                and (getattr(config, "dsa_indexer_loss_coeff", 0) or 0) > 0
+            ):
+                # The SFT indexer already normalizes each chunk by its source length.
+                # DDP averages rank gradients, so average over global sources exactly once.
+                groups = getattr(config, "chunkpipe_step_num_groups", None)
+                if not groups or groups <= 0 or not dp_group_size or dp_group_size <= 0:
+                    raise ValueError(
+                        "SFT ChunkPipe DSA requires positive chunkpipe_step_num_groups "
+                        "and DP group size."
+                    )
+                loss_denominator = groups / dp_group_size
+            elif config.enable_chunkpipe:
+                loss_denominator = num_microbatches / config.chunk_num_per_seq
+            else:
+                loss_denominator = num_microbatches
             experimental_attention_variant_loss_scale_func(
                 loss_scale * cp_size_for_scaling / loss_denominator
             )
@@ -533,8 +548,6 @@ def forward_step(
         Tensor or list[Tensor]: The output object(s) from the forward step.
         Tensor: The number of tokens.
     """
-    from megatron.core.transformer.multi_token_prediction import MTPLossAutoScaler
-
     if config.timers is not None:
         config.timers('forward-compute', log_level=2).start()
 
