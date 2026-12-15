@@ -2063,10 +2063,14 @@ def validate_args(args, defaults={}):
         args.chunkpipe_variable_chunk = len(set(args.chunk_sizes)) > 1
         if args.chunkpipe_variable_chunk:
             args.variable_seq_lengths = True
-            if not args.multi_latent_attention:
-                raise RuntimeError(
-                    "variable-length ChunkPipe requires --multi-latent-attention."
-                )
+            # 'padded' replaces the per-message shape negotiation with padding to the
+            # largest chunk. Only the interleaved ChunkPipe schedule slices received
+            # tensors back to their chunk length, so other schedules keep 'shapes'.
+            args.chunkpipe_padded_p2p = (
+                args.chunkpipe_variable_p2p == 'padded'
+                and args.virtual_pipeline_model_parallel_size is not None
+                and args.pipeline_model_parallel_size > 1
+            )
             if args.cuda_graph_impl != "none":
                 raise RuntimeError(
                     "variable-length ChunkPipe is incompatible with CUDA graphs."
@@ -2619,6 +2623,7 @@ def _add_network_size_args(parser):
         "chunk_sizes",
         "cu_chunks",
         "max_chunk_size",
+        "chunkpipe_padded_p2p",
         "keep_activations_chunks",
         "chunkpipe_forward_microbatch",
         "chunkpipe_backward_microbatch",
@@ -3065,6 +3070,12 @@ def _add_training_args(parser):
         help='Per-chunk token counts for variable-length ChunkPipe. Values must be '
         'positive and sum to --seq-length.',
     )
+    group.add_argument('--chunkpipe-variable-p2p', choices=['padded', 'shapes'],
+                       default='padded',
+                       help='How pipeline P2P handles unequal --chunk-sizes. "padded": pad '
+                       'every message to the largest chunk and slice on receive (no shape '
+                       'exchange; interleaved schedule only, others fall back to "shapes"). '
+                       '"shapes": negotiate each message shape with _communicate_shapes.')
     group.add_argument(
         '--keep-activations-chunks',
         type=int,

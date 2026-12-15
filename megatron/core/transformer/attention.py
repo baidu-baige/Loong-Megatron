@@ -498,7 +498,7 @@ class Attention(MegatronModule, TwoStageAttentionLayer, ABC):
         configuration parameters.
 
         Cache dimensions:
-        - Total tokens: kv_cache_chunk_size * chunksize
+        - Total tokens: kv_cache_chunk_size * max(chunk_sizes)
         - Batch size: config.micro_batch_size
         - Query groups: num_query_groups_per_partition
         - Head dimension: hidden_size_per_attention_head
@@ -509,7 +509,11 @@ class Attention(MegatronModule, TwoStageAttentionLayer, ABC):
         device = next(self.parameters()).device
         dtype = next(self.parameters()).dtype
 
-        total_cache_tokens = self.kv_cache_chunk_size * self.config.chunksize
+        # Cache slots are sized by the largest chunk so a variable-length chunk
+        # table still maps to a fixed, constant-stride layout (slot k starts at
+        # k * max_chunk_size). Uniform mode == chunksize, so this is unchanged.
+        slot_size = self.config.max_chunk_size or self.config.chunksize
+        total_cache_tokens = self.kv_cache_chunk_size * slot_size
         cache_shape = (total_cache_tokens, self.config.micro_batch_size,
                     self.num_query_groups_per_partition,
                     self.hidden_size_per_attention_head)
@@ -626,6 +630,25 @@ class Attention(MegatronModule, TwoStageAttentionLayer, ABC):
                 f"backward. layer={self.layer_number}"
             )
 
+    def _chunkpipe_kv_span(self, index, key, value):
+        """Validate the local SBHD token span before touching any cache slot."""
+        widths = self.config.chunk_sizes
+        prefix = self.config.cu_chunks
+        width = self.config.chunksize if widths is None else widths[index]
+        if prefix is None:
+            start = index * width if widths is None else sum(widths[:index])
+        else:
+            start = prefix[index]
+            if prefix[index + 1] - start != width:
+                raise ValueError(f"Inconsistent ChunkPipe prefix at chunk {index}")
+        slot = self.config.max_chunk_size or self.config.chunksize
+        if width <= 0 or width > slot or key.shape[0] != width or value.shape[0] != width:
+            raise ValueError(
+                f"ChunkPipe chunk {index} requires {width} rows in a {slot}-row slot, "
+                f"got key={key.shape[0]}, value={value.shape[0]}"
+            )
+        return start, width
+
     def append_chunk_key_value_cache(self, key: Tensor, value: Tensor) -> None:
         """
         Append key-value pairs for the current micro-batch to the chunk cache.
@@ -655,6 +678,13 @@ class Attention(MegatronModule, TwoStageAttentionLayer, ABC):
 
         current_microbatch = self.config.chunkpipe_forward_microbatch
 
+        index = (
+            self.config.chunkpipe_chunk_idx_in_group
+            if self.config.sft_chunkpipe_mode
+            else current_microbatch % self.num_chunks_per_seq
+        )
+        self._chunkpipe_kv_span(index, key, value)
+
         # Skip caching if this is the last chunk in the sequence
         skip_cache = False
         if self.config.sft_chunkpipe_mode:
@@ -678,9 +708,14 @@ class Attention(MegatronModule, TwoStageAttentionLayer, ABC):
         # Update cache mapping
         self.micro_batch_to_cache_chunk_map[current_microbatch] = available_chunk_id
 
-        # Calculate cache indices and store key-value pairs
-        cache_indices = torch.arange(self.config.chunksize, device=key.device) \
-                                + (available_chunk_id * self.config.chunksize)
+        # Calculate cache indices and store key-value pairs. Slots are
+        # max_chunk_size-strided (see init_chunk_key_value_cache); the number of
+        # tokens written is this chunk's real length (key.shape[0]) so
+        # variable-length chunks work. Uniform mode == chunksize and the length
+        # equals chunksize, so this is identical to the previous fixed writes.
+        slot_size = self.config.max_chunk_size or self.config.chunksize
+        cache_indices = torch.arange(key.shape[0], device=key.device) \
+                                + (available_chunk_id * slot_size)
         self.key_cache[cache_indices, :, :, :] = key.detach()
         self.value_cache[cache_indices, :, :, :] = value.detach()
 
@@ -693,16 +728,16 @@ class Attention(MegatronModule, TwoStageAttentionLayer, ABC):
 
         Args:
             key (Tensor): Current chunk's key tensor with shape
-                [chunksize, micro_batch_size, num_heads, head_dim]
+                [current_chunk_size, micro_batch_size, num_heads, head_dim]
             value (Tensor): Current chunk's value tensor with shape
-                [chunksize, micro_batch_size, num_heads, head_dim]
+                [current_chunk_size, micro_batch_size, num_heads, head_dim]
             attention_mask (Tensor): Attention mask tensor for the current chunk
 
         Returns:
             tuple: (concatenated_key, concatenated_value, adjusted_attention_mask)
                 concatenated_key: Concatenated key tensor with shape
                     [concatenated_tokens, micro_batch_size, num_heads, head_dim] where
-                    concatenated_tokens = (current_chunk_index + 1) * chunksize
+                    concatenated_tokens = cu_chunks[current_chunk_index + 1]
                 concatenated_value: Concatenated value tensor with same shape as key
                 adjusted_attention_mask: Adjusted attention mask with upper triangular masking
                     to prevent attending to future tokens in autoregressive scenarios
@@ -726,8 +761,13 @@ class Attention(MegatronModule, TwoStageAttentionLayer, ABC):
             current_chunk_idx = microbatch_idx % self.num_chunks_per_seq
         start_microbatch_idx = microbatch_idx - current_chunk_idx
 
-        # Calculate total sequence length after concatenation
-        total_concatenated_tokens = (current_chunk_idx + 1) * self.config.chunksize
+        # Calculate total sequence length after concatenation. cu_chunks is the
+        # prefix-sum of chunk_sizes, so the token count through the current chunk
+        # is cu_chunks[current_chunk_idx + 1]. Uniform mode == (idx + 1) * chunksize.
+        start, width = self._chunkpipe_kv_span(current_chunk_idx, key, value)
+        chunk_sizes = self.config.chunk_sizes
+        slot_size = self.config.max_chunk_size or self.config.chunksize
+        total_concatenated_tokens = start + width
         concatenated_shape = (total_concatenated_tokens, self.config.micro_batch_size,
                               self.num_query_groups_per_partition,
                               self.hidden_size_per_attention_head)
@@ -788,9 +828,11 @@ class Attention(MegatronModule, TwoStageAttentionLayer, ABC):
                 )
             cache_chunk_idx = self.micro_batch_to_cache_chunk_map[map_key]
 
-            # Calculate cache indices for retrieving cached data
-            chunk_indices = torch.arange(self.config.chunksize,
-                device=self.key_cache.device) + (cache_chunk_idx * self.config.chunksize)
+            # Slots are slot_size-strided; only the previous chunk's real length
+            # is read. Uniform mode == chunksize.
+            prev_len = self.config.chunksize if chunk_sizes is None else chunk_sizes[prev_chunk_idx]
+            chunk_indices = torch.arange(prev_len,
+                device=self.key_cache.device) + (cache_chunk_idx * slot_size)
 
             # Retrieve cached key and value
             cached_key = self.key_cache[chunk_indices, :, :, :]
@@ -804,31 +846,44 @@ class Attention(MegatronModule, TwoStageAttentionLayer, ABC):
                 cached_value.register_hook(value_cache_hook_fn(prev_chunk_idx))
 
             # Concatenate along sequence dimension
-            concatenated_key[current_pos : current_pos + self.config.chunksize, :, :, :] = \
+            concatenated_key[current_pos : current_pos + prev_len, :, :, :] = \
                 cached_key
-            concatenated_value[current_pos : current_pos + self.config.chunksize, :, :, :] = \
+            concatenated_value[current_pos : current_pos + prev_len, :, :, :] = \
                 cached_value
-            current_pos += self.config.chunksize
+            current_pos += prev_len
 
         # Add the current chunk's keys and values to the concatenated result
-        concatenated_key[current_pos : current_pos + self.config.chunksize, :, :, :] = \
+        cur_len = key.shape[0]
+        concatenated_key[current_pos : current_pos + cur_len, :, :, :] = \
             key
-        concatenated_value[current_pos : current_pos + self.config.chunksize, :, :, :] = \
+        concatenated_value[current_pos : current_pos + cur_len, :, :, :] = \
             value
 
         # Adjust attention mask for autoregressive (causal) attention
         adjusted_mask = None
-        if attention_mask is not None:
-            chunksize = self.config.chunksize
+        # forward() switches pretrain (and SFT multi-chunk) to causal_bottom_right, where the
+        # kernel applies the causal mask itself; building the dense [cur_len, total] mask
+        # there only costs cur_len * total bytes (48 GiB at 64K x 768K) and is never consumed
+        # by the TE kernel. Mirror the same skip used in multi_latent_attention.py.
+        uses_bottom_right = (
+            not self.config.sft_chunkpipe_mode
+            or (
+                self.config.chunkpipe_current_group_size > 1
+                and self.config.chunkpipe_chunk_idx_in_group > 0
+            )
+        )
+        if attention_mask is not None and not uses_bottom_right:
             # Create a mask that prevents attending to future tokens
-            mask_org = torch.ones(chunksize, total_concatenated_tokens, dtype=torch.bool,
+            mask_org = torch.ones(cur_len, total_concatenated_tokens, dtype=torch.bool,
                 device=self.key_cache.device)
-            mask_index = current_chunk_idx * chunksize + 1
+            # The current chunk's first token sits at cu_chunks[current_chunk_idx] in
+            # the full sequence, so the causal diagonal is that global offset + 1.
+            mask_index = start + 1
             # Apply upper triangular masking (applying in-place operation triu_ to avoid doubling memory)
             mask_org.triu_(diagonal=mask_index)
             # Reshape mask to match attention mechanism requirements
             # Using .view creates a new tensor without allocating additional memory
-            adjusted_mask = mask_org.view(1, 1, chunksize, total_concatenated_tokens)
+            adjusted_mask = mask_org.view(1, 1, cur_len, total_concatenated_tokens)
 
         return concatenated_key, concatenated_value, adjusted_mask
 

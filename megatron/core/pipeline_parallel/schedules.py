@@ -800,11 +800,14 @@ def _sync_chunkpipe_layer_configs(model):
         sync()
 
 
-def _iter_chunkpipe_attention_modules(module: torch.nn.Module) -> Iterator[Attention]:
-    """Yield self-attention cache owners inside a decoder or native MTP layer."""
+def _iter_chunkpipe_attention_modules(module: torch.nn.Module) -> Iterator[torch.nn.Module]:
+    """Include recurrent layers that opt in to the same cache lifecycle as attention."""
     for attention in module.modules():
         if isinstance(attention, Attention) and attention.attention_type == "self":
             yield attention
+        elif getattr(type(attention), "chunkpipe_cache_owner", False) is True:
+            if attention.config.enable_chunkpipe:
+                yield attention
 
 
 def remove_key_value_cache(model, micro_batch_index, mtp_num_layers):
@@ -1875,6 +1878,33 @@ def forward_backward_pipelining_with_interleaving_with_chunkpipe(
     if config.sequence_parallel:
         tensor_shape[0] = tensor_shape[0] // tp_group.size()
 
+    # chunkpipe_padded_p2p: every P2P message is padded to tensor_shape[0] rows (the largest
+    # chunk); p2p_chunk_rows[c] is the real row count of chunk c, used to slice on receive.
+    padded_p2p = getattr(config, 'chunkpipe_padded_p2p', False)
+    p2p_chunk_rows = None
+    if padded_p2p:
+        assert not config.sft_chunkpipe_mode, "chunkpipe_padded_p2p does not support SFT"
+        p2p_chunk_rows = []
+        for size in config.chunk_sizes:
+            rows = size // cp_group.size()
+            if config.sequence_parallel:
+                rows //= tp_group.size()
+            p2p_chunk_rows.append(rows)
+        assert max(p2p_chunk_rows) == tensor_shape[0], (
+            f"padded P2P expects tensor_shape[0] == largest chunk rows, got "
+            f"{tensor_shape[0]} vs {max(p2p_chunk_rows)}")
+
+    def _unpad(tensor, chunk_idx):
+        """Slice a padded P2P tensor back to chunk_idx's rows as a fresh autograd leaf."""
+        if tensor is None:
+            return None
+        rows = p2p_chunk_rows[chunk_idx]
+        if tensor.shape[0] == rows:
+            return tensor
+        assert tensor.shape[0] == tensor_shape[0], (
+            f"expected a padded P2P tensor of {tensor_shape[0]} rows, got {tensor.shape[0]}")
+        return tensor[:rows].detach().requires_grad_(tensor.requires_grad)
+
     # Compute number of warmup and remaining microbatches.
     # seems only used for vpp
     num_model_chunks = len(model)
@@ -2077,6 +2107,9 @@ def forward_backward_pipelining_with_interleaving_with_chunkpipe(
         else:
             offset = num_released_microbatches(virtual_microbatch_id, model_chunk_id)
             input_tensor = input_tensors[model_chunk_id][microbatch_id][chunk_id]
+            if padded_p2p and input_tensor is not None:
+                input_tensor = _unpad(input_tensor, chunk_id)
+                input_tensors[model_chunk_id][microbatch_id][chunk_id] = input_tensor
 
         return input_tensor
 
@@ -2303,9 +2336,14 @@ def forward_backward_pipelining_with_interleaving_with_chunkpipe(
                 if len(output_tensor_grads[model_chunk_id][microbatch_id]) == 0:
                     output_tensor_grads[model_chunk_id][microbatch_id].append(None)
 
+            # Chunks of a microbatch are appended in order 0..n-1 during forward and popped
+            # from the end during backward, so the entry popped here is chunk len-1.
+            bwd_chunk_id = len(output_tensors[model_chunk_id][microbatch_id]) - 1
             input_tensor = input_tensors[model_chunk_id][microbatch_id].pop()
             output_tensor = output_tensors[model_chunk_id][microbatch_id].pop()
             output_tensor_grad = output_tensor_grads[model_chunk_id][microbatch_id].pop(0)
+            if padded_p2p:
+                output_tensor_grad = _unpad(output_tensor_grad, bwd_chunk_id)
 
         return input_tensor, output_tensor, output_tensor_grad, None
 
@@ -4542,10 +4580,14 @@ def forward_backward_pipelining_without_interleaving_chunkpipe(
         num_sequences = num_microbatches // config.chunk_num_per_seq
 
     # Compute number of warmup microbatches.
+    # Same per-rank stagger as the standard 1F1B schedule (adjacent stages differ
+    # by one), so the steady-state send/recv pairs of neighbouring stages match
+    # within the same iteration. The extra chunk_num_per_seq - 1 forwards let all
+    # chunks of the first sequence finish forward before its last chunk runs
+    # backward; it is the same on every rank and does not change the pairing.
     num_warmup_microbatches = (
         p2p_communicator.pp_group.size() - p2p_communicator.pp_group.rank() - 1
     )
-    num_warmup_microbatches *= 2
     num_warmup_microbatches += config.chunk_num_per_seq - 1
     num_warmup_microbatches = min(num_warmup_microbatches, num_microbatches)
     num_microbatches_remaining = num_microbatches - num_warmup_microbatches
@@ -4808,19 +4850,11 @@ def forward_backward_pipelining_without_interleaving_chunkpipe(
                     input_tensor_grad, is_pp_first_stage(p2p_communicator.pp_group)
                 )
             else:
-                if i < parallel_state.get_pipeline_model_parallel_rank():
-                    input_tensor = p2p_communicator.recv_forward(
-                        recv_tensor_shapes, is_pp_first_stage(p2p_communicator.pp_group)
-                    )
-                    p2p_communicator.send_backward(
-                        input_tensor_grad, is_pp_first_stage(p2p_communicator.pp_group)
-                    )
-                else:
-                    input_tensor = p2p_communicator.send_backward_recv_forward(
-                        input_tensor_grad,
-                        recv_tensor_shapes,
-                        is_pp_first_stage(p2p_communicator.pp_group),
-                    )
+                input_tensor = p2p_communicator.send_backward_recv_forward(
+                    input_tensor_grad,
+                    recv_tensor_shapes,
+                    is_pp_first_stage(p2p_communicator.pp_group),
+                )
         chunkpipe_forward_microbatch += 1
 
     # Run cooldown backward passes.

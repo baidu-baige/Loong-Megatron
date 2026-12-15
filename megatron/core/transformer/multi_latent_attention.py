@@ -661,7 +661,15 @@ class MultiLatentAttention(Attention):
 
         # Adjust attention mask for autoregressive (causal) attention
         adjusted_mask = None
-        if attention_mask is not None:
+        # forward() switches pretrain non-DSA to causal_bottom_right, where the kernel
+        # applies the causal mask itself; building the dense [cur_len, total] mask
+        # there only costs cur_len * total bytes and is never consumed by the TE kernel.
+        # Keep SFT and DSA unchanged because they select their own mask semantics.
+        uses_bottom_right = (
+            not self.config.sft_chunkpipe_mode
+            and self.config.experimental_attention_variant != "dsa"
+        )
+        if attention_mask is not None and not uses_bottom_right:
             mask_org = torch.ones(
                 current_chunk_size,
                 total_concatenated_tokens,

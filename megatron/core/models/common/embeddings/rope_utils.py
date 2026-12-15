@@ -58,7 +58,11 @@ def get_chunkpipe_rotary_offset(config: TransformerConfig) -> int:
             else config.chunkpipe_backward_microbatch
         )
         chunk_index = microbatch % config.chunk_num_per_seq
-    return config.cu_chunks[chunk_index]
+    if config.cu_chunks is not None:
+        return config.cu_chunks[chunk_index]
+    if config.chunk_sizes is not None:
+        return sum(config.chunk_sizes[:chunk_index])
+    return chunk_index * config.chunksize
 
 
 def get_pos_emb_on_this_cp_rank(
