@@ -1880,7 +1880,9 @@ def dsa_mtp_kwargs(core_attention: ModuleSpec | type, is_mtp_layer: bool) -> dic
     """Opt only DSA into separate MTP loss slots. Other backends keep their own ABI."""
     if is_mtp_layer:
         module = get_module(core_attention)
-        if isinstance(module, type) and issubclass(module, DSAttention):
+        if isinstance(module, type) and (
+            issubclass(module, DSAttention) or getattr(module, "supports_dsa_mtp", False) is True
+        ):
             return {"is_mtp_layer": True}
     return {}
 

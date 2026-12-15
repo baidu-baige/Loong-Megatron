@@ -468,6 +468,16 @@ class Attention(MegatronModule, TwoStageAttentionLayer, ABC):
         - Initialization of cache management mappings
         """
         self.num_chunks_per_seq = self.config.chunk_num_per_seq
+        sizes, prefix = self.config.chunk_sizes, self.config.cu_chunks
+        if sizes is not None and len(sizes) != self.num_chunks_per_seq:
+            raise ValueError("ChunkPipe needs one width per chunk")
+        if prefix is not None:
+            if len(prefix) != self.num_chunks_per_seq + 1 or prefix[0] != 0:
+                raise ValueError("ChunkPipe prefix must start at zero and include the final end")
+            for i in range(self.num_chunks_per_seq):
+                width = sizes[i] if sizes is not None else self.config.chunksize
+                if width <= 0 or prefix[i + 1] - prefix[i] != width:
+                    raise ValueError(f"Inconsistent ChunkPipe prefix at chunk {i}")
 
         # Calculate cache chunk size based on pipeline parallelism configuration
         pipeline_world_size = get_pg_size(self.pg_collection.pp)
@@ -639,7 +649,7 @@ class Attention(MegatronModule, TwoStageAttentionLayer, ABC):
             start = index * width if widths is None else sum(widths[:index])
         else:
             start = prefix[index]
-            if prefix[index + 1] - start != width:
+            if prefix[0] != 0 or prefix[index + 1] - start != width:
                 raise ValueError(f"Inconsistent ChunkPipe prefix at chunk {index}")
         slot = self.config.max_chunk_size or self.config.chunksize
         if width <= 0 or width > slot or key.shape[0] != width or value.shape[0] != width:
@@ -2097,6 +2107,11 @@ class Attention(MegatronModule, TwoStageAttentionLayer, ABC):
                     )
                 return grad + self.value_cache_grad.pop(chunk_idx)
 
+            # Cache slots and cache gradient hooks always use SBHD. Packed
+            # attention drops the singleton batch axis before rotary embedding.
+            packed_thd = packed_seq_params is not None and packed_seq_params.qkv_format == "thd"
+            if packed_thd:
+                key, value = key.unsqueeze(1), value.unsqueeze(1)
             if self.is_enable_grad_chunkpipe():
                 key.register_hook(key_hook_fn)
                 value.register_hook(value_hook_fn)
@@ -2110,7 +2125,11 @@ class Attention(MegatronModule, TwoStageAttentionLayer, ABC):
                 and self.config.chunkpipe_chunk_idx_in_group > 0
             ):
                 attn_mask_type = AttnMaskType.causal_bottom_right
+                if packed_thd:
+                    query = query.unsqueeze(1)
                 packed_seq_params = None
+            elif packed_thd:
+                key, value = key.squeeze(1), value.squeeze(1)
 
         # ==================================
         # core attention computation
