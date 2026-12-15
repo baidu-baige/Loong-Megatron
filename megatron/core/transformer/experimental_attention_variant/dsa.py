@@ -1915,7 +1915,7 @@ class DSAttention(MegatronModule):
         is_mtp_layer: bool = False,
     ):
         super().__init__(config=config)
-        if config.enable_chunkpipe:
+        if getattr(config, "enable_chunkpipe", False):
             raise NotImplementedError("ChunkPipe with native DSA requires a causal key prefix.")
 
         self.layer_number = layer_number
