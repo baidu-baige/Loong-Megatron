@@ -543,7 +543,8 @@ class MegatronFSDP(torch.nn.Module):
         if wait_bucket_ready:
             for param in params:
                 bucket_id = self.param_and_grad_buffer.param_to_param_group[param]
-                ag_pipeline.wait_bucket_ready(bucket_id, bwd)
+                if ag_pipeline.get_fsdp_buffer(bucket_id, bwd) is not None:
+                    ag_pipeline.wait_bucket_ready(bucket_id, bwd)
                 if bwd and is_float8tensor(param):
                     fp8_create_transpose_cache(param)
 
@@ -1380,7 +1381,8 @@ class MegatronFSDP(torch.nn.Module):
                     self.all_gather_pipeline.wait_bucket_ready(bucket_id, False)
 
             for bucket_id in range(self.all_gather_pipeline.num_buckets):
-                self.all_gather_pipeline.wait_bucket_ready(bucket_id, False)
+                if self.all_gather_pipeline.get_fsdp_buffer(bucket_id, False) is not None:
+                    self.all_gather_pipeline.wait_bucket_ready(bucket_id, False)
 
     def start_grad_sync(self, *unused):
         """
