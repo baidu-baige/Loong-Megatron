@@ -53,6 +53,7 @@ class RotaryEmbedding(nn.Module):
             on the GPU. Defaults to False
         cp_group (torch.distributed.ProcessGroup, optional): Process group for context parallel.
             Defaults to None.
+        dtype (torch.dtype, optional): Inverse-frequency buffer dtype. Defaults to torch.float32.
     """
 
     def __init__(
@@ -66,6 +67,7 @@ class RotaryEmbedding(nn.Module):
         rope_scaling_factor: float = 8.0,
         use_cpu_initialization: bool = False,
         cp_group: Optional[torch.distributed.ProcessGroup] = None,
+        dtype: torch.dtype = torch.float32,
     ) -> None:
         super().__init__()
 
@@ -77,7 +79,7 @@ class RotaryEmbedding(nn.Module):
         self.seq_len_interpolation_factor = seq_len_interpolation_factor
         device = 'cpu' if use_cpu_initialization else torch.cuda.current_device()
         self.inv_freq = 1.0 / (
-            rotary_base ** (torch.arange(0, dim, 2, dtype=torch.float32, device=device) / dim)
+            rotary_base ** (torch.arange(0, dim, 2, dtype=dtype, device=device) / dim)
         )
 
         if rope_scaling:

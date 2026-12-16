@@ -198,6 +198,8 @@ def deallocate_output_tensor(out, deallocate_pipeline_outputs=False):
 
     # Base case: deallocate tensor
     assert isinstance(out, torch.Tensor), "expected Tensor, found %s." % type(out).__name__
+    if out.requires_grad and out.is_leaf:
+        return
     assert out._base is None, "counter-productive to free a view of another tensor."
     out.data = torch.empty((1,), device=out.device, dtype=out.dtype)
 
@@ -232,6 +234,10 @@ def custom_backward(output, grad_output):
         allow_unreachable=True,
         accumulate_grad=True,
     )
+
+
+def _is_backward_target(output, input_tensors):
+    return output.requires_grad and (not output.is_leaf or any(output is x for x in input_tensors))
 
 
 def get_tensor_device(tensor: Union[torch.Tensor, Dict[str, torch.Tensor]]):
@@ -575,8 +581,8 @@ def backward_step(input_tensor, output_tensor, output_tensor_grad, config):
     # will not participate in the computation.
     # This results in a tensor that does not require gradients.
     # In such cases, we intentionally skip the backward pass while preserving zero gradients.
-    if output_tensor[0].requires_grad:
-        if config.deallocate_pipeline_outputs:
+    if _is_backward_target(output_tensor[0], input_tensor):
+        if config.deallocate_pipeline_outputs and not output_tensor[0].is_leaf:
             custom_backward(output_tensor[0], output_tensor_grad[0])
         else:
             torch.autograd.backward(output_tensor[0], grad_tensors=output_tensor_grad[0])
@@ -620,11 +626,13 @@ def backward_step_multimodule(
         return tensor
 
     # Retain gradients on all input tensors.
+    input_tensors = []
     for module_name, tensor in input_tensor.items():
         if isinstance(tensor, list):
             tensor = tensor[0]
         if tensor is not None:
             tensor.retain_grad()
+            input_tensors.append(tensor)
 
     # Last stage: output_tensor is a scalar loss from the language model.
     # Associate it with the language_model_module_name.
@@ -648,8 +656,10 @@ def backward_step_multimodule(
 
         # In multi-modal models like VLM, some batches may not have images.
         # In such cases, skip backward while preserving zero gradients.
-        if output_tensor_module is not None and output_tensor_module.requires_grad:
-            if config.deallocate_pipeline_outputs:
+        if output_tensor_module is not None and _is_backward_target(
+            output_tensor_module, input_tensors
+        ):
+            if config.deallocate_pipeline_outputs and not output_tensor_module.is_leaf:
                 custom_backward(output_tensor_module, output_tensor_grad_module)
             else:
                 torch.autograd.backward(

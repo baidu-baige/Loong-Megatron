@@ -316,6 +316,21 @@ class TEQuantizationParams:
             raise NotImplementedError(f"Unhandled configuration type {config_type}")
 
 
+def _apply_selective_fp8(module, config, ub_name, is_expert, num_gemms=1):
+    """Let selected layers inherit FP8 and use TE's high precision override elsewhere."""
+    if not getattr(config, "selective_fp8", False):
+        return
+    from megatron.core.fp8_utils import _use_fp8_for_module
+
+    module._selective_fp8_disabled = not _use_fp8_for_module(
+        config, type(module), ub_name, is_expert=is_expert, num_gemms=num_gemms
+    )
+    if module._selective_fp8_disabled:
+        module.te_quant_params = TEQuantizationParams(
+            training_recipe=TEQuantizationRecipe(), evaluation_recipe=None
+        )
+
+
 def _get_fp8_model_init_for_quant_recipe(qrecipe: TEQuantizationRecipe):
     if qrecipe.inherit_model_init_context:
         # Preserve both the enclosing recipe and whether storage is enabled. In
@@ -1225,6 +1240,15 @@ class TENorm:
         )
 
         instance.returns_residual = use_fused_residual
+
+        from megatron.core.transformer.module import restore_fp16module_inputs_to_fp32
+
+        restore_fp16module_inputs_to_fp32(
+            instance,
+            config,
+            weight_is_fp32=lambda module: module.weight.dtype == torch.float32,
+        )
+
         return cast(LayerNormInterface, instance)
 
 
@@ -1395,6 +1419,7 @@ class TELinear(te.pytorch.Linear):
         self.te_quant_params: Optional[TEQuantizationParams] = None
         quant_config = get_quant_config_or_none(name, config.quant_recipe)
         self.finish_init(quant_config)
+        _apply_selective_fp8(self, config, tp_comm_buffer_name, is_expert)
         init_quant_context = _get_fp8_model_init_for_quant_params(
             self.te_quant_params, torch.is_grad_enabled()
         )
@@ -1622,6 +1647,7 @@ class TELayerNormColumnParallelLinear(te.pytorch.LayerNormLinear):
         self.te_quant_params: Optional[TEQuantizationParams] = None
         quant_config = get_quant_config_or_none(name, config.quant_recipe)
         self.finish_init(quant_config)
+        _apply_selective_fp8(self, config, tp_comm_buffer_name, is_expert)
         init_quant_context = _get_fp8_model_init_for_quant_params(
             self.te_quant_params, torch.is_grad_enabled()
         )
@@ -2422,6 +2448,9 @@ class TEDotProductAttention(te.pytorch.DotProductAttention):
         self.kept_packed_seq_params.discard("tokens_per_sample")
         self.kept_packed_seq_params.discard("cp_scatter_cache")
 
+        # cu_seqlens_cpu is used by linear attention; TE does not accept it.
+        self.kept_packed_seq_params.discard("cu_seqlens_cpu")
+
         if get_te_version() < PkgVersion("2.2.0"):
             self.kept_packed_seq_params.discard("pad_between_seqs")
 
@@ -2768,6 +2797,7 @@ if HAVE_TE and is_te_min_version("1.9.0.dev0"):
             self.te_quant_params: Optional[TEQuantizationParams] = None
             quant_config = get_quant_config_or_none(name, config.quant_recipe)
             self.finish_init(quant_config)
+            _apply_selective_fp8(self, config, tp_comm_buffer_name, is_expert, num_gemms)
             init_quant_context = _get_fp8_model_init_for_quant_params(
                 self.te_quant_params, torch.is_grad_enabled()
             )

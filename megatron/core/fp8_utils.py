@@ -6,7 +6,7 @@ import importlib
 import weakref
 from contextlib import nullcontext
 from functools import wraps
-from typing import List, Optional, Union
+from typing import Callable, List, Optional, Union
 
 import torch
 
@@ -118,6 +118,52 @@ def _is_instance_or_param_data(tensor: torch.Tensor, tensor_class: type) -> bool
     return isinstance(tensor, tensor_class) or isinstance(
         _unwrap_parameter_data(tensor), tensor_class
     )
+
+
+_selective_fp8_init_decision_fn: Optional[Callable[..., bool]] = None
+
+
+def register_selective_fp8_init_decision(fn: Optional[Callable[..., bool]]) -> None:
+    """Register the model provider's per-module policy, or clear it with None."""
+    global _selective_fp8_init_decision_fn
+    _selective_fp8_init_decision_fn = fn
+
+
+def _get_allowed_ub_names_from_config(config):
+    """Resolve the static allowlist shared by the default policy and LF."""
+    return config.selective_fp8_allowed_ub_names or ()
+
+
+def _use_fp8_for_module(config, te_cls, ub_name, *, is_expert, num_gemms):
+    """Evaluate once, before TE chooses the parameter storage format."""
+    if _selective_fp8_init_decision_fn is None:
+        if config.fp8_dynamic_policy_path:
+            raise RuntimeError("Dynamic FP8 selection requires a registered initialization policy")
+        return ub_name in _get_allowed_ub_names_from_config(config)
+    return _selective_fp8_init_decision_fn(
+        config,
+        te_cls=te_cls,
+        ub_name=ub_name,
+        init_kwargs={"is_expert": is_expert, "num_gemms": num_gemms},
+    )
+
+
+def validate_selective_fp8_coverage(model: torch.nn.Module) -> None:
+    """Check only components that opted in, including TE grouped linears."""
+    from megatron.core.extensions import transformer_engine as te_ext
+
+    types = TE_LINEAR_TYPES + tuple(
+        cls
+        for cls in (te_ext.TEColumnParallelGroupedLinear, te_ext.TERowParallelGroupedLinear)
+        if cls is not None
+    )
+    for name, module in model.named_modules():
+        if (
+            isinstance(module, types)
+            and getattr(getattr(module, "config", None), "selective_fp8", False)
+            and not hasattr(module, "_selective_fp8_disabled")
+        ):
+            raise RuntimeError(f"Missing selective FP8 policy for module {name}")
 
 
 def is_float8tensor(tensor: torch.Tensor) -> bool:

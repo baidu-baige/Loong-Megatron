@@ -89,6 +89,13 @@ class TransformerConfig(ModelParallelConfig):
     mtp_use_repeated_layer: bool = False
     """Use a single MTP layer repeatedly instead of multiple separate layers."""
 
+    mtp_connection_type: Literal['sequential', 'parallel'] = 'sequential'
+    """How logical MTP depths receive hidden states.
+
+    'sequential' feeds each layer from the previous MTP depth. 'parallel'
+    feeds every MTP depth from the main model hidden state.
+    """
+
     freeze_base_model_for_mtp: bool = False
     """Freeze every non-MTP parameter and avoid recording backbone activations."""
 
@@ -687,6 +694,21 @@ class TransformerConfig(ModelParallelConfig):
     """Python import path to a callable quantizer factory, e.g., package.module.quantizer_factory.
     Required when fp8_recipe is custom."""
 
+    selective_fp8: bool = False
+    """If True, enable selective FP8 training: only whitelisted modules
+    (determined by selective_fp8_allowed_ub_names or the registered init decision)
+    run in FP8, all other modules (MLP, norms, etc.) stay in BF16."""
+
+    selective_fp8_allowed_ub_names: Optional[List[str]] = None
+    """Userbuffer names (TE linear layer names) that are allowed to run in FP8 during
+    selective FP8 training. Defaults to empty (no modules enabled) if not specified."""
+
+    fp8_dynamic_policy_path: Optional[str] = None
+    """Path to the model provider's per-module FP8 policy file."""
+
+    fp8_dynamic_num_tokens: int = 0
+    """Effective token count for dynamic FP8 selection. Zero lets the provider infer it."""
+
     fp8_margin: int = 0
     """Margin for the scaling factor computation."""
 
@@ -1073,6 +1095,24 @@ class TransformerConfig(ModelParallelConfig):
 
     moe_apply_probs_on_input: bool = False
     """Apply probs on input of experts instead of applying after activation and glu."""
+
+    use_fp32_dtype_for_param_pattern: Optional[List[str]] = field(
+        default=None,
+        metadata={
+            "argparse_meta": {
+                "nargs": "*",
+                "help": (
+                    "Parameter and buffer name patterns to keep in FP32 during FP16/BF16 "
+                    'training. Allowed values are "expert_bias", "output_layer", '
+                    '"final_layernorm", "input_layernorm", "pre_mlp_layernorm", "router", '
+                    '"self_attention_hyper_connection", "mlp_hyper_connection", "attn_hc", '
+                    '"ffn_hc", "hc_head", "sinks", "position_bias", "e_score_correction_bias", '
+                    '"q_a_norm", "kv_norm", "post_attention_layernorm", and "norm".'
+                ),
+            }
+        },
+    )
+    """Parameter and buffer name patterns to keep in FP32 during FP16/BF16 training."""
 
     moe_latent_size: Optional[int] = None
     """Latent projection dimension for MoE. If None, MoE latent projections are not used."""
@@ -1664,6 +1704,14 @@ class TransformerConfig(ModelParallelConfig):
         """
         super().__post_init__()
         self._validate_cp_layouts()
+        if self.mtp_connection_type not in ('sequential', 'parallel'):
+            raise ValueError(
+                "mtp_connection_type must be either 'sequential' or 'parallel'."
+            )
+        if self.mtp_connection_type == 'parallel' and self.mtp_hsm:
+            raise ValueError(
+                "mtp_connection_type='parallel' cannot be combined with mtp_hsm=True."
+            )
 
         if self.attn_logit_softcapping is not None and not (
             math.isfinite(self.attn_logit_softcapping) and self.attn_logit_softcapping > 0
@@ -1948,6 +1996,11 @@ class TransformerConfig(ModelParallelConfig):
                 "experimental_attention_variant='gdn' "
                 "or deprecated alias experimental_attention_variant='gated_delta_net'."
             )
+
+        if self.selective_fp8 and not self.fp8:
+            raise ValueError("selective_fp8 requires FP8 training to be enabled.")
+        if self.selective_fp8 and self.quant_recipe is not None:
+            raise ValueError("Specify only one per-module policy: selective_fp8 or quant_recipe.")
 
         if self.fp8:
             # cannot support first last layer bf16 with delayed scaling
@@ -3763,6 +3816,33 @@ class TransformerConfig(ModelParallelConfig):
             ):
                 raise ValueError("fused permutation is not available. Please install TE >= 2.1.0.")
 
+        if self.use_fp32_dtype_for_param_pattern is not None:
+            allowed_modules = {
+                "expert_bias",
+                "output_layer",
+                "final_layernorm",
+                "input_layernorm",
+                "pre_mlp_layernorm",
+                "router",
+                "self_attention_hyper_connection",
+                "mlp_hyper_connection",
+                "attn_hc",
+                "ffn_hc",
+                "hc_head",
+                "sinks",
+                "position_bias",
+                "e_score_correction_bias",
+                "q_a_norm",
+                "kv_norm",
+                "post_attention_layernorm",
+                "norm",
+            }
+            invalid_modules = set(self.use_fp32_dtype_for_param_pattern) - allowed_modules
+            assert not invalid_modules, (
+                f"Invalid choices for use_fp32_dtype_for_param_pattern: {invalid_modules}. "
+                f"Allowed modules are: {allowed_modules}"
+            )
+
         if self.overlap_moe_expert_parallel_comm:
             # TODO: remove this after we fix the hang issue with torch version < 2.6.0
             assert is_torch_min_version(
@@ -4221,6 +4301,9 @@ class MLATransformerConfig(TransformerConfig):
     """Cache the low dimensional tensors for MLA rather than full KV cache.
        This is only for the dynamic inference backend and requires that 
        Flash MLA is installed."""
+
+    padding_v_to_qk_dim: bool = False
+    """Pad MLA value channels to the query and key head width."""
 
     mla_down_proj_fusion: bool = False
     """Enable fused q/kv down-projection and fused input layernorm when backend supports.
