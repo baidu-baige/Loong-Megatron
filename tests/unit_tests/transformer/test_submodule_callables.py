@@ -68,9 +68,9 @@ def run_model_submodules_with_capture(model, input_tensors, microbatches):
 
     output_tensors = []
     # get callables
-    callables, dw = build_layer_callables(model)
-    attn, dispatch, moe, combine, post_process = callables
-    assert post_process is None
+    callables, _ = build_layer_callables(model)
+    attn, dispatch, moe, combine, post_combine, mtp_post_process, post_attention = callables
+    assert mtp_post_process is None
     dummy_model = DummyState()
     dummy_model.decoder = DummyState()
     dummy_model.decoder.final_layernorm = None
@@ -78,10 +78,14 @@ def run_model_submodules_with_capture(model, input_tensors, microbatches):
         # build mock func/state
         node = DummyNode()
         node.is_mtp = False
+        node.is_last_layer = True
         node.chunk_state.model = dummy_model
 
         # attn fwd
-        local_tokens, probs = attn(node, input_tensors[i])
+        attn_output = attn(node, input_tensors[i])
+        local_tokens, probs = (
+            post_attention(node, attn_output) if post_attention is not None else attn_output
+        )
 
         # dispatch fwd
         dispatched_tokens = dispatch(node, local_tokens, probs)
@@ -91,6 +95,8 @@ def run_model_submodules_with_capture(model, input_tensors, microbatches):
 
         # combine fwd
         hidden_states = combine(node, expert_output)
+        if post_combine is not None:
+            hidden_states = post_combine(node, hidden_states)
 
         # loss
         output_tensors.append(hidden_states)
@@ -116,7 +122,15 @@ def test_mtp_pre_dispatch_applies_hybrid_empty_decoder_final_norm(monkeypatch):
 
     def fake_build_layer_callables(_layer):
         return (
-            [inner_pre_dispatch, unused_forward, unused_forward, unused_forward, None],
+            [
+                inner_pre_dispatch,
+                unused_forward,
+                unused_forward,
+                unused_forward,
+                unused_forward,
+                None,
+                None,
+            ],
             {"pre_dispatch_computation": object()},
         )
 
