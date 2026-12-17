@@ -56,6 +56,18 @@ from .optimizer_config import OptimizerConfig
 logger = getLogger(__name__)
 
 
+def _load_parameter_state(filename, *, use_mmap):
+    """Read on the owning rank, falling back for files without mmap support."""
+    if use_mmap:
+        try:
+            state = torch.load(filename, mmap=True)
+        except Exception:
+            state = None
+        if state is not None:
+            return state
+    return torch.load(filename)
+
+
 def _zero_grad_group_helper(
     group: List[torch.nn.Parameter], set_to_none: bool, use_decoupled_grad: bool = False
 ):
@@ -2067,7 +2079,11 @@ class ChainedOptimizer(MegatronOptimizer):
         states = []
         for optimizer in self.chained_optimizers:
             if hasattr(optimizer, 'get_parameter_state_dp_zero'):
-                state_dict = optimizer.get_parameter_state_dp_zero()
+                state_dict = None
+                if hasattr(optimizer, '_get_parameter_state_dp_zero_from_state_arenas'):
+                    state_dict = optimizer._get_parameter_state_dp_zero_from_state_arenas()
+                if state_dict is None:
+                    state_dict = optimizer.get_parameter_state_dp_zero()
 
                 # Save checkpoint economically, only when DP rank = 0, state dict
                 # needs to be saved.
@@ -2099,7 +2115,10 @@ class ChainedOptimizer(MegatronOptimizer):
 
             # Lazy loading checkpoint, state dict is needed only when DP rank = 0.
             if optimizer.data_parallel_group.rank() == 0 and states is None:
-                states = torch.load(filename)
+                states = _load_parameter_state(
+                    filename,
+                    use_mmap=getattr(getattr(optimizer, "optimizer", None), "contiguous_state", False),
+                )
 
             state_dict = states[idx] if states else None
             optimizer.load_parameter_state_from_dp_zero(
