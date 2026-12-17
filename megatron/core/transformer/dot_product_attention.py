@@ -50,6 +50,11 @@ class DotProductAttention(MegatronModule):
         cp_comm_type: Optional[str] = None,
         pg_collection: Optional[ProcessGroupCollection] = None,
     ):
+        if config.enable_chunkpipe:
+            raise NotImplementedError(
+                "ChunkPipe requires an attention backend with bottom-right causal masking; "
+                "local attention is not supported."
+            )
         super().__init__(config=config)
 
         self.config: TransformerConfig = config

@@ -35,6 +35,7 @@ from megatron.core.tensor_parallel.mappings import (
 )
 from megatron.core.transformer.attention import Attention
 from megatron.core.transformer.enums import AttnMaskType
+from megatron.core.transformer.experimental_attention_variant.dsa import dsa_mtp_kwargs
 from megatron.core.transformer.mla_qk_norm_config import QKNormConfigResolver
 from megatron.core.transformer.spec_utils import ModuleSpec, build_module
 from megatron.core.transformer.transformer_config import MLATransformerConfig
@@ -149,6 +150,8 @@ class AbsorbedMLASelfAttention(Attention):
         name: str | None = None,
         is_mtp_layer: bool = False,
     ):
+        if config.enable_chunkpipe:
+            raise NotImplementedError("ChunkPipe with absorbed DSA requires a causal key prefix.")
         if pg_collection is None:
             pg_collection = ProcessGroupCollection.use_mpu_process_groups()
 
@@ -228,6 +231,7 @@ class AbsorbedMLASelfAttention(Attention):
             v_channels=self.config.kv_lora_rank,
             cp_comm_type=cp_comm_type,
             pg_collection=self.pg_collection,
+            **dsa_mtp_kwargs(submodules.core_attention, is_mtp_layer),
         )
 
         # Output.

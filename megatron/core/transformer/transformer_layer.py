@@ -1190,6 +1190,17 @@ class TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageAt
         """Checkpoint the complete attention path that precedes the MLP."""
         inference_context = deprecate_inference_params(inference_context, inference_params)
 
+        # Checkpoint replay detaches tensors and drops Python attributes. Unpacked DSA
+        # shares top-k indices through the mask object, just as packed DSA uses
+        # packed_seq_params. Keep that per-forward object across the replay.
+        shared_index_mask = (
+            attention_mask
+            if packed_seq_params is None
+            and getattr(self.config, "experimental_attention_variant", None) == "dsa"
+            and (self.config.dsa_indexer_topk_freq or 1) > 1
+            else None
+        )
+
         def checkpoint_forward(
             hidden_states,
             attention_mask,
@@ -1206,7 +1217,9 @@ class TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageAt
         ):
             return self._forward_attention(
                 hidden_states,
-                attention_mask=attention_mask,
+                attention_mask=(
+                    shared_index_mask if shared_index_mask is not None else attention_mask
+                ),
                 context=context,
                 context_mask=context_mask,
                 rotary_pos_emb=rotary_pos_emb,

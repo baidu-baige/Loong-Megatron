@@ -24,6 +24,7 @@ from megatron.core.models.backends import BackendSpecProvider, get_backend
 from megatron.core.packed_seq_params import PackedSeqParams
 from megatron.core.pipeline_parallel.utils import is_vp_last_stage
 from megatron.core.process_groups_config import ProcessGroupCollection
+from megatron.core.recompute import should_recompute_chunkpipe
 from megatron.core.tensor_observation import is_observing_tensor, observe_tensor
 from megatron.core.tensor_parallel import (
     gather_from_sequence_parallel_region,
@@ -789,14 +790,16 @@ def _vocab_parallel_argmax(
     return winning_rank * vocab_shard_size + winning_local_argmax  # [s, b]
 
 
+@torch.no_grad()
 def _compute_mtp_acceptance_counts(
-    mtp_logits: Tensor,
+    mtp_logits: Optional[Tensor],
     mtp_labels: Tensor,
     loss_mask: Tensor,
     tp_group: Optional[torch.distributed.ProcessGroup] = None,
+    preds: Optional[Tensor] = None,
 ) -> tuple[Tensor, Tensor]:
-    """Compute MTP acceptance correct/total counts."""
-    with torch.no_grad():
+    """Compute acceptance from sharded logits or global predictions from linear CE."""
+    if preds is None:
         if (
             tp_group is None
             and parallel_state.is_initialized()
@@ -813,11 +816,11 @@ def _compute_mtp_acceptance_counts(
         else:
             preds = torch.argmax(mtp_logits, dim=-1)  # [s, b]
 
-        labels_match = mtp_labels.transpose(0, 1).contiguous()  # [b, s] => [s, b]
-        mask_match = loss_mask.transpose(0, 1).contiguous()  # [b, s] => [s, b]
-        valid_positions = mask_match.bool()
-        correct = ((preds == labels_match) & valid_positions).sum().float()
-        total = valid_positions.sum().float()
+    labels_match = mtp_labels.transpose(0, 1).contiguous()  # [b, s] => [s, b]
+    mask_match = loss_mask.transpose(0, 1).contiguous()  # [b, s] => [s, b]
+    valid_positions = mask_match.bool()
+    correct = ((preds == labels_match) & valid_positions).sum().float()
+    total = valid_positions.sum().float()
 
     return correct, total
 
@@ -1185,24 +1188,32 @@ def process_mtp_loss(
         )
         mtp_input_mask = mtp_input_mask.to(dtype=torch.bool)
 
+    fuse_linear = (
+        getattr(config, "cross_entropy_loss_fusion", False)
+        and config.cross_entropy_fusion_impl == "linear"
+    )
     for mtp_layer_number in range(config.mtp_num_layers):
-        mtp_logits, _ = output_layer(
-            hidden_states_list[mtp_layer_number + 1],
-            weight=output_weight,
-            runtime_gather_output=False,
-        )
-        if scale_logits_fn is not None:
-            mtp_logits = scale_logits_fn(mtp_logits)
-        if is_observing_tensor("mtp_logits"):
-            observe_tensor(
-                output_layer,
-                f"mtp_logits.{mtp_layer_number}",
-                "mtp_logits",
-                mtp_logits,
-                tp_shard_dim=-1,
-                sequence_dim=0,
-                batch_dim=1,
+        mtp_hidden = hidden_states_list[mtp_layer_number + 1]
+        mtp_logits = None
+        predictions = None
+        if not fuse_linear:
+            mtp_logits, _ = output_layer(
+                mtp_hidden,
+                weight=output_weight,
+                runtime_gather_output=False,
             )
+            if scale_logits_fn is not None:
+                mtp_logits = scale_logits_fn(mtp_logits)
+            if is_observing_tensor("mtp_logits"):
+                observe_tensor(
+                    output_layer,
+                    f"mtp_logits.{mtp_layer_number}",
+                    "mtp_logits",
+                    mtp_logits,
+                    tp_shard_dim=-1,
+                    sequence_dim=0,
+                    batch_dim=1,
+                )
         if config.attention_cp_layout == "contiguous":
             mtp_labels, loss_mask, mtp_input_mask = roll_contiguous_fields(
                 (mtp_labels, loss_mask, mtp_input_mask), cp_group, packed_seq_params
@@ -1260,7 +1271,18 @@ def process_mtp_loss(
                 # no-mask fast path for all non-multimodal MTP callers.
                 num_tokens = rolled_num_tokens
 
-        mtp_loss = compute_language_model_loss(mtp_labels, mtp_logits)
+        if fuse_linear:
+            if scale_logits_fn is not None:
+                mtp_hidden = scale_logits_fn(mtp_hidden)
+            result = output_layer(
+                mtp_hidden, weight=output_weight, labels=mtp_labels, return_argmax=is_training
+            )
+            if is_training:
+                mtp_loss, predictions = result
+            else:
+                mtp_loss = result
+        else:
+            mtp_loss = compute_language_model_loss(mtp_labels, mtp_logits)
 
         mtp_loss = layer_loss_mask * mtp_loss
 
@@ -1269,7 +1291,7 @@ def process_mtp_loss(
                 torch.sum(mtp_loss) * (num_tokens > 0).to(mtp_loss.dtype)
             ) / num_tokens.clamp(min=1)
             correct, total = _compute_mtp_acceptance_counts(
-                mtp_logits, mtp_labels, layer_loss_mask, tp_group=tp_group
+                mtp_logits, mtp_labels, layer_loss_mask, tp_group=tp_group, preds=predictions
             )
 
             if metric_avg_group is None:
@@ -1347,6 +1369,10 @@ class MultiTokenPredictionLayer(MegatronModule):
         Args:
             name (str | None): module instance name passed top-down from its paranet module
         """
+        if config.enable_chunkpipe and (mtp_layer_pattern is not None or config.keep_mtp_in_bf16):
+            raise NotImplementedError(
+                "ChunkPipe does not support Hybrid MTP or --keep-mtp-in-bf16."
+            )
         if config.keep_mtp_in_bf16:
             config = deepcopy(config)
             config.fp4 = None
@@ -1596,7 +1622,11 @@ class MultiTokenPredictionLayer(MegatronModule):
                 f"mtp_input_mask shape {mtp_input_mask.shape} must match "
                 f"input_ids shape {input_ids.shape}"
             )
-        if padding_mask is not None and self.config.sequence_parallel:
+        if (
+            padding_mask is not None
+            and self.config.sequence_parallel
+            and not getattr(self.config, 'enable_chunkpipe', False)
+        ):
             # The mask is SP-sharded, while IDs and CP metadata cover the full
             # CP-local sequence. Restore that sequence before either layout's roll.
             padding_mask = gather_from_sequence_parallel_region(
@@ -1604,67 +1634,68 @@ class MultiTokenPredictionLayer(MegatronModule):
                 tensor_parallel_output_grad=False,
                 group=self.tp_group,
             ).transpose(0, 1)
-        if self.config.attention_cp_layout == "contiguous":
-            input_ids, position_ids, padding_mask, mtp_input_mask = roll_contiguous_fields(
-                (input_ids, position_ids, padding_mask, mtp_input_mask),
-                self.cp_group,
-                packed_seq_params,
-                fill_values=(0, 0, True, False),
-            )
-            if mtp_input_mask is not None:
-                mtp_input_mask = mtp_input_mask.to(dtype=torch.bool)
-        else:
-            if mtp_input_mask is None:
-                input_ids, _ = roll_tensor(
-                    input_ids,
-                    shifts=-1,
-                    dims=-1,
-                    cp_group=self.cp_group,
-                    packed_seq_params=packed_seq_params,
-                    return_sum=False,
+        if not getattr(self.config, 'enable_chunkpipe', False):
+            if self.config.attention_cp_layout == "contiguous":
+                input_ids, position_ids, padding_mask, mtp_input_mask = roll_contiguous_fields(
+                    (input_ids, position_ids, padding_mask, mtp_input_mask),
+                    self.cp_group,
+                    packed_seq_params,
+                    fill_values=(0, 0, True, False),
                 )
+                if mtp_input_mask is not None:
+                    mtp_input_mask = mtp_input_mask.to(dtype=torch.bool)
             else:
-                # Roll IDs and validity together so CP performs one boundary exchange.
-                token_metadata = torch.cat(
-                    (input_ids, mtp_input_mask.to(dtype=input_ids.dtype)), dim=0
-                )
-                token_metadata, _ = roll_tensor(
-                    token_metadata,
+                if mtp_input_mask is None:
+                    input_ids, _ = roll_tensor(
+                        input_ids,
+                        shifts=-1,
+                        dims=-1,
+                        cp_group=self.cp_group,
+                        packed_seq_params=packed_seq_params,
+                        return_sum=False,
+                    )
+                else:
+                    # Roll IDs and validity together so CP performs one boundary exchange.
+                    token_metadata = torch.cat(
+                        (input_ids, mtp_input_mask.to(dtype=input_ids.dtype)), dim=0
+                    )
+                    token_metadata, _ = roll_tensor(
+                        token_metadata,
+                        shifts=-1,
+                        dims=-1,
+                        cp_group=self.cp_group,
+                        packed_seq_params=packed_seq_params,
+                        return_sum=False,
+                    )
+                    input_ids, mtp_input_mask = token_metadata.chunk(2, dim=0)
+                    mtp_input_mask = mtp_input_mask.to(dtype=torch.bool)
+                position_ids, _ = roll_tensor(
+                    position_ids,
                     shifts=-1,
                     dims=-1,
                     cp_group=self.cp_group,
                     packed_seq_params=packed_seq_params,
                     return_sum=False,
                 )
-                input_ids, mtp_input_mask = token_metadata.chunk(2, dim=0)
-                mtp_input_mask = mtp_input_mask.to(dtype=torch.bool)
-            position_ids, _ = roll_tensor(
-                position_ids,
-                shifts=-1,
-                dims=-1,
-                cp_group=self.cp_group,
-                packed_seq_params=packed_seq_params,
-                return_sum=False,
-            )
-            if padding_mask is not None:
-                # Roll validity so zero-filled sequence ends remain padding.
-                valid_mask, _ = roll_tensor(
-                    ~padding_mask,
-                    shifts=-1,
-                    dims=-1,
-                    cp_group=self.cp_group,
-                    packed_seq_params=packed_seq_params,
-                    return_sum=False,
+                if padding_mask is not None:
+                    # Roll validity so zero-filled sequence ends remain padding.
+                    valid_mask, _ = roll_tensor(
+                        ~padding_mask,
+                        shifts=-1,
+                        dims=-1,
+                        cp_group=self.cp_group,
+                        packed_seq_params=packed_seq_params,
+                        return_sum=False,
+                    )
+                    padding_mask = ~valid_mask
+            if padding_mask is not None and self.config.sequence_parallel:
+                padding_mask = (
+                    scatter_to_sequence_parallel_region(
+                        padding_mask.transpose(0, 1).contiguous(), group=self.tp_group
+                    )
+                    .transpose(0, 1)
+                    .contiguous()
                 )
-                padding_mask = ~valid_mask
-        if padding_mask is not None and self.config.sequence_parallel:
-            padding_mask = (
-                scatter_to_sequence_parallel_region(
-                    padding_mask.transpose(0, 1).contiguous(), group=self.tp_group
-                )
-                .transpose(0, 1)
-                .contiguous()
-            )
         # embedding
         decoder_input = embedding(input_ids=input_ids, position_ids=position_ids)
 
@@ -1939,6 +1970,8 @@ class MultiTokenPredictionLayer(MegatronModule):
         sequence_len_offset: Optional[Tensor] = None,
         packed_seq_params_by_layout: Optional[dict[CPLayout, PackedSeqParams | None]] = None,
         cp_layout_plan: Optional[THDCPLayoutPlan] = None,
+        *,
+        recompute_for_chunkpipe: bool = False,
     ):
         """Forward a legacy GPT MTP layer with activation recomputation.
 
@@ -2050,7 +2083,10 @@ class MultiTokenPredictionLayer(MegatronModule):
                     sequence_len_offset,
                 )
 
-        if self.config.recompute_method == 'uniform':
+        if recompute_for_chunkpipe:
+            with outer_quantization_context:
+                outputs = checkpoint_handler()
+        elif self.config.recompute_method == 'uniform':
             # Uniformly divide the total number of Transformer layers and checkpoint
             # the input activation of each divided chunk.
             # A method to further reduce memory usage reducing checkpoints.
@@ -2155,11 +2191,15 @@ class MultiTokenPredictionLayer(MegatronModule):
                 decoder_input=decoder_input, hidden_states=hidden_states
             )
 
+        recompute_for_chunkpipe = self.mtp_layer_pattern is None and should_recompute_chunkpipe(
+            self.config, training=self.training
+        )
+
         # Legacy GPT MTP owns one outer checkpoint around its projection and Transformer
         # layer. Hybrid MTP instead delegates full recompute to the nested HybridStack so
         # that ``recompute_num_layers`` controls its layer chunks without nesting checkpoints.
         use_outer_recompute = (
-            self.config.recompute_granularity == 'full'
+            (self.config.recompute_granularity == 'full' or recompute_for_chunkpipe)
             and self.training
             and self.mtp_layer_pattern is None
         )
@@ -2180,6 +2220,7 @@ class MultiTokenPredictionLayer(MegatronModule):
                 sequence_len_offset=sequence_len_offset,
                 packed_seq_params_by_layout=packed_seq_params_by_layout,
                 cp_layout_plan=cp_layout_plan,
+                recompute_for_chunkpipe=recompute_for_chunkpipe,
             )
         else:
             hidden_states = self._proj_and_transformer_layer(
@@ -2667,6 +2708,26 @@ class MultiTokenPredictionBlock(MegatronModule):
         if hidden_state_mixing_enabled:
             hidden_state_history = [hidden_states]
 
+        if self.config.enable_chunkpipe and decoder_input is None:
+            full_input_ids = input_ids
+            full_position_ids = position_ids
+            full_mtp_input_mask = mtp_input_mask
+            full_padding_mask = padding_mask
+            if full_padding_mask is not None and self.sequence_parallel:
+                full_padding_mask = gather_from_sequence_parallel_region(
+                    full_padding_mask.transpose(0, 1).contiguous(),
+                    tensor_parallel_output_grad=False,
+                    group=self.tp_group,
+                ).transpose(0, 1)
+            roll_packed_seq_params = packed_seq_params
+            if (
+                getattr(self.config, 'sft_chunkpipe_mode', False)
+                and self.config.chunkpipe_current_group_size > 1
+                and full_input_ids is not None
+                and full_input_ids.size(-1) > self.config.chunksize
+            ):
+                roll_packed_seq_params = None
+
         for iteration in range(self.config.mtp_num_layers):
             layer_idx = 0 if self.mtp_use_repeated_layer else iteration
 
@@ -2693,6 +2754,79 @@ class MultiTokenPredictionBlock(MegatronModule):
                         return_sum=False,
                     )
                     padding_mask = ~valid_mask.transpose(0, 1).contiguous()
+
+            if self.config.enable_chunkpipe and decoder_input is None:
+                full_input_ids, _ = roll_tensor(
+                    full_input_ids,
+                    shifts=-1,
+                    dims=-1,
+                    cp_group=self.cp_group,
+                    packed_seq_params=roll_packed_seq_params,
+                    return_sum=False,
+                    cp_layout=self.config.attention_cp_layout,
+                )
+                full_position_ids, _ = roll_tensor(
+                    full_position_ids,
+                    shifts=-1,
+                    dims=-1,
+                    cp_group=self.cp_group,
+                    packed_seq_params=roll_packed_seq_params,
+                    return_sum=False,
+                    cp_layout=self.config.attention_cp_layout,
+                )
+                if full_mtp_input_mask is not None:
+                    full_mtp_input_mask, _ = roll_tensor(
+                        full_mtp_input_mask,
+                        shifts=-1,
+                        dims=-1,
+                        cp_group=self.cp_group,
+                        packed_seq_params=roll_packed_seq_params,
+                        return_sum=False,
+                        cp_layout=self.config.attention_cp_layout,
+                        fill_value=False,
+                    )
+                if full_padding_mask is not None:
+                    full_valid_mask, _ = roll_tensor(
+                        ~full_padding_mask,
+                        shifts=-1,
+                        dims=-1,
+                        cp_group=self.cp_group,
+                        packed_seq_params=roll_packed_seq_params,
+                        return_sum=False,
+                        cp_layout=self.config.attention_cp_layout,
+                        fill_value=False,
+                    )
+                    full_padding_mask = ~full_valid_mask
+                chunk_sizes = getattr(self.config, 'chunk_sizes', None)
+                if chunk_sizes is not None:
+                    chunk_size = chunk_sizes[self.config.chunkpipe_chunk_idx_in_group]
+                else:
+                    chunk_size = self.config.chunksize
+                layer_input_ids = full_input_ids[:, :chunk_size].clone()
+                layer_position_ids = full_position_ids[:, :chunk_size].clone()
+                layer_mtp_input_mask = (
+                    None
+                    if full_mtp_input_mask is None
+                    else full_mtp_input_mask[:, :chunk_size].clone()
+                )
+                if full_padding_mask is None:
+                    layer_padding_mask = None
+                else:
+                    layer_padding_mask = full_padding_mask[:, :chunk_size].clone()
+                    if self.sequence_parallel:
+                        layer_padding_mask = (
+                            scatter_to_sequence_parallel_region(
+                                layer_padding_mask.transpose(0, 1).contiguous(),
+                                group=self.tp_group,
+                            )
+                            .transpose(0, 1)
+                            .contiguous()
+                        )
+            else:
+                layer_input_ids = input_ids
+                layer_position_ids = position_ids
+                layer_mtp_input_mask = mtp_input_mask
+                layer_padding_mask = padding_mask
 
             # Older HSM entries predict earlier targets than the newest entry. Roll
             # them once per depth so all candidates correspond to the same target.
@@ -2771,11 +2905,11 @@ class MultiTokenPredictionBlock(MegatronModule):
                 padding_mask,
                 mtp_input_mask,
             ) = self.layers[layer_idx](
-                input_ids=input_ids,
-                position_ids=position_ids,
+                input_ids=layer_input_ids,
+                position_ids=layer_position_ids,
                 hidden_states=hidden_states_input,
                 attention_mask=attention_mask,
-                padding_mask=padding_mask,
+                padding_mask=layer_padding_mask,
                 inference_params=inference_params,
                 rotary_pos_emb=rotary_pos_emb,
                 rotary_pos_cos=rotary_pos_cos,
@@ -2786,7 +2920,7 @@ class MultiTokenPredictionBlock(MegatronModule):
                 sequence_len_offset=sequence_len_offset,
                 embedding=embedding,
                 decoder_input=decoder_input,
-                mtp_input_mask=mtp_input_mask,
+                mtp_input_mask=layer_mtp_input_mask,
                 **(extra_block_kwargs or {}),
             )
 
