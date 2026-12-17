@@ -21,7 +21,7 @@ from megatron.core.inference.utils import InferenceMode
 from megatron.core.packed_seq_params import PackedSeqParams
 from megatron.core.pipeline_parallel.utils import is_vp_first_stage, is_vp_last_stage
 from megatron.core.process_groups_config import ProcessGroupCollection
-from megatron.core.recompute import checkpointed_forward
+from megatron.core.recompute import checkpointed_forward, should_recompute_chunkpipe
 from megatron.core.tensor_observation import observe_layer_residuals
 from megatron.core.transformer.cuda_graphs import annotate_first_last_layer
 from megatron.core.transformer.enums import InferenceCudaGraphScope, LayerType
@@ -690,9 +690,11 @@ class TransformerBlock(GraphableMegatronModule, MegatronModule):
             use_mhc_recompute=use_mhc_recompute,
         )
 
+        recompute_for_chunkpipe = should_recompute_chunkpipe(self.config, training=self.training)
+        full_recompute = self.training and self.config.recompute_granularity == 'full'
         with rng_context, outer_quantization_context:
             # Forward pass.
-            if self.config.recompute_granularity == 'full' and self.training:
+            if recompute_for_chunkpipe or full_recompute:
                 checkpointed_result = checkpointed_forward(
                     self,
                     hidden_states=hidden_states,
@@ -706,7 +708,8 @@ class TransformerBlock(GraphableMegatronModule, MegatronModule):
                     padding_mask=padding_mask,
                     extract_layer_indices=extract_layer_indices,
                     layer_offset=layer_offset,
-                    recompute_num_layers=self._recompute_num_layers,
+                    recompute_num_layers=self._recompute_num_layers if full_recompute else None,
+                    recompute_for_chunkpipe=recompute_for_chunkpipe,
                     **kwargs,
                 )
                 # Handle return value from _checkpointed_forward

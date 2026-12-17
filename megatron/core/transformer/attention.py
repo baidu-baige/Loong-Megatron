@@ -451,6 +451,465 @@ class Attention(MegatronModule, TwoStageAttentionLayer, ABC):
             # the quantized tensor.
             set_save_original_input(self.linear_proj)
 
+        if self.config.enable_chunkpipe:
+            self.setup_chunkpipe_kv_cache_config()
+
+    def setup_chunkpipe_kv_cache_config(self) -> None:
+        """
+        Configure chunkpipe-specific key-value cache parameters and data structures.
+
+        Sets up the cache size based on pipeline parallelism configuration and initializes
+        cache management structures. This method must be called once during initialization
+        when chunkpipe functionality is enabled.
+
+        Configuration includes:
+        - Number of chunks per sequence
+        - Cache chunk size calculation based on pipeline rank/world size
+        - Initialization of cache management mappings
+        """
+        self.num_chunks_per_seq = self.config.chunk_num_per_seq
+        sizes, prefix = self.config.chunk_sizes, self.config.cu_chunks
+        if sizes is not None and len(sizes) != self.num_chunks_per_seq:
+            raise ValueError("ChunkPipe needs one width per chunk")
+        if prefix is not None:
+            if len(prefix) != self.num_chunks_per_seq + 1 or prefix[0] != 0:
+                raise ValueError("ChunkPipe prefix must start at zero and include the final end")
+            for i in range(self.num_chunks_per_seq):
+                width = sizes[i] if sizes is not None else self.config.chunksize
+                if width <= 0 or prefix[i + 1] - prefix[i] != width:
+                    raise ValueError(f"Inconsistent ChunkPipe prefix at chunk {i}")
+
+        # Calculate cache chunk size based on pipeline parallelism configuration
+        pipeline_world_size = get_pg_size(self.pg_collection.pp)
+        pipeline_rank = get_pg_rank(self.pg_collection.pp)
+        if self.config.sft_chunkpipe_mode and self.config.virtual_pipeline_model_parallel_size is not None:
+            # SFT + VPP: all sequences in one VP group means VP0 holds all entries
+            # until VP1 backward completes. Max concurrent cache per VP stage =
+            # num_microbatches - num_sequences (all non-last-chunk entries).
+            num_mb = self.config.chunkpipe_num_microbatches
+            num_seq = num_mb // self.num_chunks_per_seq
+            self.kv_cache_chunk_size = num_mb - num_seq
+        elif self.config.virtual_pipeline_model_parallel_size is not None:
+            self.kv_cache_chunk_size = (pipeline_world_size - pipeline_rank - 1) * 2 \
+                + self.num_chunks_per_seq * self.config.virtual_pipeline_model_parallel_size
+        else:
+            self.kv_cache_chunk_size = (pipeline_world_size - pipeline_rank - 1) * 2 + self.num_chunks_per_seq
+
+        # Initialize cache management data structures
+        self.micro_batch_to_cache_chunk_map = {}
+        self.empty_chunk_indices = list(range(self.kv_cache_chunk_size))
+
+    def init_chunk_key_value_cache(self) -> None:
+        """
+        Initialize the chunk key-value cache memory allocations.
+
+        Creates empty tensors for storing key and value cache data with proper
+        dimensions and data types. The cache size is determined by chunkpipe
+        configuration parameters.
+
+        Cache dimensions:
+        - Total tokens: kv_cache_chunk_size * max(chunk_sizes)
+        - Batch size: config.micro_batch_size
+        - Query groups: num_query_groups_per_partition
+        - Head dimension: hidden_size_per_attention_head
+
+        Note: This should be called after setup_chunkpipe_kv_cache_config()
+        """
+        # Initialize cache tensors with proper device and dtype
+        device = next(self.parameters()).device
+        dtype = next(self.parameters()).dtype
+
+        # Cache slots are sized by the largest chunk so a variable-length chunk
+        # table still maps to a fixed, constant-stride layout (slot k starts at
+        # k * max_chunk_size). Uniform mode == chunksize, so this is unchanged.
+        slot_size = self.config.max_chunk_size or self.config.chunksize
+        total_cache_tokens = self.kv_cache_chunk_size * slot_size
+        cache_shape = (total_cache_tokens, self.config.micro_batch_size,
+                    self.num_query_groups_per_partition,
+                    self.hidden_size_per_attention_head)
+
+        self.key_cache = torch.zeros(cache_shape, device=device, dtype=dtype)
+        self.value_cache = torch.zeros(cache_shape, device=device, dtype=dtype)
+
+        self.key_cache_grad = {}
+        self.value_cache_grad = {}
+
+    def is_enable_grad_chunkpipe(self):
+        """
+        Determine if gradient hooks should be registered during chunkpipe forward computation.
+
+        Returns:
+            bool:
+                - Returns False if gradient is enabled in forward computation
+                - Returns True if gradient is disabled in forward computation
+
+        Raises:
+            RuntimeError: If chunkpipe is not enabled
+        """
+        if not self.config.enable_chunkpipe:
+            raise RuntimeError("This method is valid only for Chunkpipe, please check config.enable_chunkpipe=True")
+
+        # In forward recomputation before backward pass, gradient should be enabled
+        if not self.config.chunkpipe_forward:
+            return True
+
+        # During inference, gradient should always be disabled
+        if not self.training:
+            return False
+
+        # During last 'keep_activations_chunks' chunks, gradient should be enabled
+        if self.config.sft_chunkpipe_mode:
+            # SFT: use scheduler-provided chunk index
+            current_chunk_idx = self.config.chunkpipe_chunk_idx_in_group
+            effective_group = self.config.chunkpipe_current_group_size
+        else:
+            # Pretrain: derive from global counter (all groups same size)
+            current_chunk_idx = self.config.chunkpipe_forward_microbatch % self.num_chunks_per_seq
+            effective_group = self.num_chunks_per_seq
+        return (current_chunk_idx + self.config.keep_activations_chunks >= effective_group)
+
+    def clear_chunk_key_value_cache(self) -> None:
+        """
+        Clear all chunk key-value cache data and reset cache management state.
+
+        This method resets the cache to its initial empty state by:
+        - Marking all chunks as available (empty_chunk_indices)
+        - Clearing micro-batch to cache chunk mappings
+        - Preserving allocated memory for future reuse
+
+        Raises:
+            RuntimeError: If chunkpipe functionality is not enabled in configuration
+        """
+        if not self.config.enable_chunkpipe:
+            raise RuntimeError(
+                "Chunk key-value cache operations require chunkpipe to be enabled. "
+                "Please check your configuration."
+            )
+
+        # Reset all cache management structures to initial state
+        self.empty_chunk_indices = list(range(self.kv_cache_chunk_size))
+        self.micro_batch_to_cache_chunk_map.clear()
+
+    def delete_chunk_key_value_cache(self, micro_batch_index: int) -> None:
+        """
+        Remove a specific micro-batch's key-value cache entry.
+
+        Args:
+            micro_batch_index: Index of the micro-batch whose cache should be deleted
+
+        Operation sequence:
+        1. Remove the micro-batch mapping from cache dictionary
+        2. Mark the corresponding cache chunk as available for reuse
+        3. Skip silently if micro-batch index is not found in cache
+
+        Raises:
+            RuntimeError: If chunkpipe functionality is not enabled
+        """
+        if not self.config.enable_chunkpipe:
+            raise RuntimeError(
+                "Chunk key-value cache operations require chunkpipe to be enabled. "
+                "Please check your configuration."
+            )
+
+        # Skip if the micro-batch index is not found in the cache map
+        if micro_batch_index not in self.micro_batch_to_cache_chunk_map:
+            return
+
+        # Remove the cache entry and mark the chunk as available
+        cache_chunk_index = self.micro_batch_to_cache_chunk_map.pop(micro_batch_index)
+        self.empty_chunk_indices.append(cache_chunk_index)
+
+    def check_kv_cache_grad_consumed(self):
+        """Check key_cache_grad/value_cache_grad are empty after a group's backward completes.
+
+        In SFT chunkpipe, each group's backward must consume all cache grads accumulated
+        during that group's forward. Any remaining entries indicate a LIFO order violation.
+        """
+        if self.key_cache_grad:
+            orphan_keys = list(self.key_cache_grad.keys())
+            self.key_cache_grad.clear()
+            assert False, (
+                f"[ChunkPipe] Orphan key_cache_grad entries {orphan_keys} remain after group "
+                f"backward. layer={self.layer_number}"
+            )
+        if self.value_cache_grad:
+            orphan_keys = list(self.value_cache_grad.keys())
+            self.value_cache_grad.clear()
+            assert False, (
+                f"[ChunkPipe] Orphan value_cache_grad entries {orphan_keys} remain after group "
+                f"backward. layer={self.layer_number}"
+            )
+
+    def _chunkpipe_backward_boundary(self) -> tuple[int, bool]:
+        """Read the current group at hook execution time during backward."""
+        if self.config.sft_chunkpipe_mode:
+            chunk_idx = self.config.chunkpipe_chunk_idx_in_group
+            is_last = chunk_idx >= self.config.chunkpipe_current_group_size - 1
+        else:
+            chunk_idx = (
+                self.config.chunkpipe_backward_microbatch
+                % self.num_chunks_per_seq
+            )
+            is_last = chunk_idx == self.num_chunks_per_seq - 1
+        return chunk_idx, is_last
+
+    def _chunkpipe_kv_span(self, index, key, value):
+        """Validate the local SBHD token span before touching any cache slot."""
+        widths = self.config.chunk_sizes
+        prefix = self.config.cu_chunks
+        width = self.config.chunksize if widths is None else widths[index]
+        if prefix is None:
+            start = index * width if widths is None else sum(widths[:index])
+        else:
+            start = prefix[index]
+            if prefix[0] != 0 or prefix[index + 1] - start != width:
+                raise ValueError(f"Inconsistent ChunkPipe prefix at chunk {index}")
+        slot = self.config.max_chunk_size or self.config.chunksize
+        if width <= 0 or width > slot or key.shape[0] != width or value.shape[0] != width:
+            raise ValueError(
+                f"ChunkPipe chunk {index} requires {width} rows in a {slot}-row slot, "
+                f"got key={key.shape[0]}, value={value.shape[0]}"
+            )
+        return start, width
+
+    def append_chunk_key_value_cache(self, key: Tensor, value: Tensor) -> None:
+        """
+        Append key-value pairs for the current micro-batch to the chunk cache.
+
+        Args:
+            key: Tensor containing key vectors to cache
+            value: Tensor containing value vectors to cache
+
+        Cache strategy:
+        - Only caches during forward pass (config.chunkpipe_forward)
+        - Skips caching for the last chunk in a sequence
+        - Allocates cache space from available chunk indices
+        - Updates micro-batch to cache chunk mapping
+
+        Raises:
+            RuntimeError: If chunkpipe is not enabled or no cache chunks available
+        """
+        if not self.config.enable_chunkpipe:
+            raise RuntimeError(
+                "Chunk key-value cache operations require chunkpipe to be enabled. "
+                "Please check your configuration."
+            )
+
+        # Only cache during forward pass
+        if not self.config.chunkpipe_forward:
+            return
+
+        current_microbatch = self.config.chunkpipe_forward_microbatch
+
+        index = (
+            self.config.chunkpipe_chunk_idx_in_group
+            if self.config.sft_chunkpipe_mode
+            else current_microbatch % self.num_chunks_per_seq
+        )
+        self._chunkpipe_kv_span(index, key, value)
+
+        # Skip caching if this is the last chunk in the sequence
+        skip_cache = False
+        if self.config.sft_chunkpipe_mode:
+            # SFT: use scheduler-provided chunk index to detect last chunk
+            if self.config.chunkpipe_chunk_idx_in_group >= self.config.chunkpipe_current_group_size - 1:
+                skip_cache = True
+        else:
+            # Pretrain: derive from global counter (all groups same size)
+            if (current_microbatch + 1) % self.num_chunks_per_seq == 0:
+                skip_cache = True
+
+        if skip_cache:
+            return
+
+        # Get an available cache chunk
+        if not self.empty_chunk_indices:
+            raise RuntimeError("No available cache chunks. Consider increasing cache size or clearing old entries.")
+
+        available_chunk_id = self.empty_chunk_indices.pop(0)
+
+        # Update cache mapping
+        self.micro_batch_to_cache_chunk_map[current_microbatch] = available_chunk_id
+
+        # Calculate cache indices and store key-value pairs. Slots are
+        # max_chunk_size-strided (see init_chunk_key_value_cache); the number of
+        # tokens written is this chunk's real length (key.shape[0]) so
+        # variable-length chunks work. Uniform mode == chunksize and the length
+        # equals chunksize, so this is identical to the previous fixed writes.
+        slot_size = self.config.max_chunk_size or self.config.chunksize
+        cache_indices = torch.arange(key.shape[0], device=key.device) \
+                                + (available_chunk_id * slot_size)
+        self.key_cache[cache_indices, :, :, :] = key.detach()
+        self.value_cache[cache_indices, :, :, :] = value.detach()
+
+    def concat_cached_chunk_key_value(self, key, value, attention_mask):
+        """Concatenate all cached key-value chunks for the current sequence.
+
+        This function is used during chunkpipe processing to combine cached key-value pairs
+        from previous chunks with the current chunk's keys and values. This enables the
+        attention mechanism to see the full sequence context across chunk boundaries.
+
+        Args:
+            key (Tensor): Current chunk's key tensor with shape
+                [current_chunk_size, micro_batch_size, num_heads, head_dim]
+            value (Tensor): Current chunk's value tensor with shape
+                [current_chunk_size, micro_batch_size, num_heads, head_dim]
+            attention_mask (Tensor): Attention mask tensor for the current chunk
+
+        Returns:
+            tuple: (concatenated_key, concatenated_value, adjusted_attention_mask)
+                concatenated_key: Concatenated key tensor with shape
+                    [concatenated_tokens, micro_batch_size, num_heads, head_dim] where
+                    concatenated_tokens = cu_chunks[current_chunk_index + 1]
+                concatenated_value: Concatenated value tensor with same shape as key
+                adjusted_attention_mask: Adjusted attention mask with upper triangular masking
+                    to prevent attending to future tokens in autoregressive scenarios
+
+        Raises:
+            RuntimeError: If chunkpipe is not enabled in config
+        """
+        # Check if chunkpipe functionality is enabled
+        if not self.config.enable_chunkpipe:
+            raise RuntimeError("Chunk concatenation requires chunkpipe to be enabled.")
+
+        # Determine current processing stage (forward or backward pass) and position
+        is_forward = self.config.chunkpipe_forward
+        microbatch_idx = (self.config.chunkpipe_forward_microbatch if is_forward
+                         else self.config.chunkpipe_backward_microbatch)
+        if self.config.sft_chunkpipe_mode:
+            # SFT: use scheduler-provided chunk index within group
+            current_chunk_idx = self.config.chunkpipe_chunk_idx_in_group
+        else:
+            # Pretrain: derive from global counter (all groups same size)
+            current_chunk_idx = microbatch_idx % self.num_chunks_per_seq
+        start_microbatch_idx = microbatch_idx - current_chunk_idx
+
+        # Calculate total sequence length after concatenation. cu_chunks is the
+        # prefix-sum of chunk_sizes, so the token count through the current chunk
+        # is cu_chunks[current_chunk_idx + 1]. Uniform mode == (idx + 1) * chunksize.
+        start, width = self._chunkpipe_kv_span(current_chunk_idx, key, value)
+        chunk_sizes = self.config.chunk_sizes
+        slot_size = self.config.max_chunk_size or self.config.chunksize
+        total_concatenated_tokens = start + width
+        concatenated_shape = (total_concatenated_tokens, self.config.micro_batch_size,
+                              self.num_query_groups_per_partition,
+                              self.hidden_size_per_attention_head)
+
+        # Initialize zero tensors for concatenated key and value of previous and current chunk
+        concatenated_key = torch.zeros(concatenated_shape,
+            device=self.key_cache.device, dtype=self.key_cache.dtype)
+        concatenated_value = torch.zeros(concatenated_shape,
+            device=self.key_cache.device, dtype=self.key_cache.dtype)
+
+        def key_cache_hook_fn(chunk_index):
+            """
+            Hook function to accumulate gradient of loss of current chunk
+            with respect to cached key of previous chunk during backward pass.
+            """
+            def hook_fn(grad):
+                if chunk_index not in self.key_cache_grad:
+                    self.key_cache_grad[chunk_index] = grad
+                else:
+                    self.key_cache_grad[chunk_index] += grad
+                return grad
+            return hook_fn
+
+        def value_cache_hook_fn(chunk_index):
+            """
+            Hook function to accumulate gradient of loss of current chunk
+            with respect to cached value of previous chunk during backward pass.
+            """
+            def hook_fn(grad):
+                if chunk_index not in self.value_cache_grad:
+                    self.value_cache_grad[chunk_index] = grad
+                else:
+                    self.value_cache_grad[chunk_index] += grad
+                return grad
+            return hook_fn
+
+        # Retrieve all previous chunks from cache and concatenate with current chunk
+        current_pos = 0
+        for prev_chunk_idx in range(current_chunk_idx):
+            # Get the cache index for this previous chunk
+            map_key = start_microbatch_idx + prev_chunk_idx
+            if map_key not in self.micro_batch_to_cache_chunk_map:
+                try:
+                    import torch.distributed as dist
+                    rank = dist.get_rank() if dist.is_initialized() else -1
+                except Exception:
+                    rank = -1
+                raise RuntimeError(
+                    f"[ChunkPipe Debug Rank {rank}] KeyError: map key {map_key} not found.\n"
+                    f"  microbatch_idx={microbatch_idx} is_forward={is_forward}\n"
+                    f"  current_chunk_idx={current_chunk_idx} start={start_microbatch_idx}\n"
+                    f"  map keys={sorted(self.micro_batch_to_cache_chunk_map.keys())}\n"
+                    f"  fwd_mb={getattr(self.config, 'chunkpipe_forward_microbatch', 'N/A')}\n"
+                    f"  bwd_mb={getattr(self.config, 'chunkpipe_backward_microbatch', 'N/A')}\n"
+                    f"  chunk_idx_in_group={getattr(self.config, 'chunkpipe_chunk_idx_in_group', 'N/A')}\n"
+                    f"  group_size={getattr(self.config, 'chunkpipe_current_group_size', 'N/A')}\n"
+                    f"  layer={self.layer_number}"
+                )
+            cache_chunk_idx = self.micro_batch_to_cache_chunk_map[map_key]
+
+            # Slots are slot_size-strided; only the previous chunk's real length
+            # is read. Uniform mode == chunksize.
+            prev_len = self.config.chunksize if chunk_sizes is None else chunk_sizes[prev_chunk_idx]
+            chunk_indices = torch.arange(prev_len,
+                device=self.key_cache.device) + (cache_chunk_idx * slot_size)
+
+            # Retrieve cached key and value
+            cached_key = self.key_cache[chunk_indices, :, :, :]
+            cached_value = self.value_cache[chunk_indices, :, :, :]
+
+            # Set up gradient hooks for backward pass
+            if self.is_enable_grad_chunkpipe():
+                cached_key.requires_grad = True
+                cached_value.requires_grad = True
+                cached_key.register_hook(key_cache_hook_fn(prev_chunk_idx))
+                cached_value.register_hook(value_cache_hook_fn(prev_chunk_idx))
+
+            # Concatenate along sequence dimension
+            concatenated_key[current_pos : current_pos + prev_len, :, :, :] = \
+                cached_key
+            concatenated_value[current_pos : current_pos + prev_len, :, :, :] = \
+                cached_value
+            current_pos += prev_len
+
+        # Add the current chunk's keys and values to the concatenated result
+        cur_len = key.shape[0]
+        concatenated_key[current_pos : current_pos + cur_len, :, :, :] = \
+            key
+        concatenated_value[current_pos : current_pos + cur_len, :, :, :] = \
+            value
+
+        # Adjust attention mask for autoregressive (causal) attention
+        adjusted_mask = None
+        # forward() switches pretrain (and SFT multi-chunk) to causal_bottom_right, where the
+        # kernel applies the causal mask itself; building the dense [cur_len, total] mask
+        # there only costs cur_len * total bytes (48 GiB at 64K x 768K) and is never consumed
+        # by the TE kernel. Mirror the same skip used in multi_latent_attention.py.
+        uses_bottom_right = (
+            not self.config.sft_chunkpipe_mode
+            or (
+                self.config.chunkpipe_current_group_size > 1
+                and self.config.chunkpipe_chunk_idx_in_group > 0
+            )
+        )
+        if attention_mask is not None and not uses_bottom_right:
+            # Create a mask that prevents attending to future tokens
+            mask_org = torch.ones(cur_len, total_concatenated_tokens, dtype=torch.bool,
+                device=self.key_cache.device)
+            # The current chunk's first token sits at cu_chunks[current_chunk_idx] in
+            # the full sequence, so the causal diagonal is that global offset + 1.
+            mask_index = start + 1
+            # Apply upper triangular masking (applying in-place operation triu_ to avoid doubling memory)
+            mask_org.triu_(diagonal=mask_index)
+            # Reshape mask to match attention mechanism requirements
+            # Using .view creates a new tensor without allocating additional memory
+            adjusted_mask = mask_org.view(1, 1, cur_len, total_concatenated_tokens)
+
+        return concatenated_key, concatenated_value, adjusted_mask
+
     def _checkpointed_attention_forward(
         self,
         query,
@@ -1623,6 +2082,56 @@ class Attention(MegatronModule, TwoStageAttentionLayer, ABC):
             # value_layer = apply_rotary_pos_emb(value_layer, k_pos_emb)
         nvtx_range_pop(suffix="rotary_pos_emb")
 
+        if self.config.enable_chunkpipe and self.attention_type == "self":
+
+            def key_hook_fn(grad):
+                chunk_idx, is_last = self._chunkpipe_backward_boundary()
+                if is_last:
+                    return grad
+                if chunk_idx not in self.key_cache_grad:
+                    raise RuntimeError(
+                        f"[ChunkPipe] key_cache_grad[{chunk_idx}] is unavailable; "
+                        f"layer={self.layer_number}, "
+                        f"bwd_mb={self.config.chunkpipe_backward_microbatch}"
+                    )
+                return grad + self.key_cache_grad.pop(chunk_idx)
+
+            def value_hook_fn(grad):
+                chunk_idx, is_last = self._chunkpipe_backward_boundary()
+                if is_last:
+                    return grad
+                if chunk_idx not in self.value_cache_grad:
+                    raise RuntimeError(
+                        f"[ChunkPipe] value_cache_grad[{chunk_idx}] is unavailable; "
+                        f"layer={self.layer_number}, "
+                        f"bwd_mb={self.config.chunkpipe_backward_microbatch}"
+                    )
+                return grad + self.value_cache_grad.pop(chunk_idx)
+
+            # Cache slots and cache gradient hooks always use SBHD. Packed
+            # attention drops the singleton batch axis before rotary embedding.
+            packed_thd = packed_seq_params is not None and packed_seq_params.qkv_format == "thd"
+            if packed_thd:
+                key, value = key.unsqueeze(1), value.unsqueeze(1)
+            if self.is_enable_grad_chunkpipe():
+                key.register_hook(key_hook_fn)
+                value.register_hook(value_hook_fn)
+
+            self.append_chunk_key_value_cache(key, value)
+            key, value, attention_mask = self.concat_cached_chunk_key_value(
+                key, value, attention_mask
+            )
+            if not self.config.sft_chunkpipe_mode or (
+                self.config.chunkpipe_current_group_size > 1
+                and self.config.chunkpipe_chunk_idx_in_group > 0
+            ):
+                attn_mask_type = AttnMaskType.causal_bottom_right
+                if packed_thd:
+                    query = query.unsqueeze(1)
+                packed_seq_params = None
+            elif packed_thd:
+                key, value = key.squeeze(1), value.squeeze(1)
+
         # ==================================
         # core attention computation
         # ==================================
@@ -1760,6 +2269,10 @@ class SelfAttention(Attention):
         Args:
             name (str | None): module instance name passed top-down from its paranet module
         """
+        if config.enable_chunkpipe and config.context_parallel_size > 1:
+            raise NotImplementedError(
+                "ChunkPipe with standard self-attention requires context_parallel_size=1."
+            )
         super().__init__(
             config=config,
             submodules=submodules,
@@ -1836,6 +2349,8 @@ class SelfAttention(Attention):
             if k_norm_cls is not None
             else None
         )
+        if self.config.enable_chunkpipe:
+            self.init_chunk_key_value_cache()
 
     def run_realtime_tests(self):
         """Performs a consistency check.

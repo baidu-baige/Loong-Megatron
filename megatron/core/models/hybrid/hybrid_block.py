@@ -34,7 +34,7 @@ from megatron.core.models.hybrid.shortcut_block import (
 )
 from megatron.core.packed_seq_params import PackedSeqParams
 from megatron.core.process_groups_config import ProcessGroupCollection
-from megatron.core.recompute import checkpointed_forward
+from megatron.core.recompute import checkpointed_forward, should_recompute_chunkpipe
 from megatron.core.ssm.context_parallel.chunkwise import build_packed_sequence_cp_metadata
 from megatron.core.ssm.mamba_layer import MambaLayer
 from megatron.core.tensor_observation import observe_layer_residuals
@@ -198,6 +198,13 @@ class HybridStack(MegatronModule):
         self._mhc_block_end_plan: Optional[List[bool]] = None
 
         self.layer_config_list = layer_config_list
+        if self.config.enable_chunkpipe and any(
+            type(layer_config) in (layer_utils.MambaLayerConfig, layer_utils.GDNLayerConfig)
+            for layer_config in layer_config_list
+        ):
+            raise NotImplementedError("ChunkPipe requires state carry for Mamba and GDN layers.")
+        if self.config.enable_chunkpipe and self.config.moe_shortcut_connection:
+            raise NotImplementedError("ChunkPipe recompute does not support MoE shortcuts.")
         self._has_linear_layer_with_chunkwise_cp = self.cp_group.size() > 1 and any(
             type(layer_config) is layer_utils.MambaLayerConfig
             and layer_config.linear_cp_mode == "chunkwise"
@@ -550,14 +557,21 @@ class HybridStack(MegatronModule):
 
     def update_config(self, chunkpipe_forward: bool, chunk_microbatch: int) -> None:
         """Propagate ChunkPipe microbatch state to this stack and its layers."""
-        for config in [self.config] + [
-            layer.config for layer in self.layers if getattr(layer, "config", None) is not None
-        ]:
-            config.chunkpipe_forward = chunkpipe_forward
-            if chunkpipe_forward:
-                config.chunkpipe_forward_microbatch = chunk_microbatch
-            else:
-                config.chunkpipe_backward_microbatch = chunk_microbatch
+        self.config.chunkpipe_forward = chunkpipe_forward
+        if chunkpipe_forward:
+            self.config.chunkpipe_forward_microbatch = chunk_microbatch
+        else:
+            self.config.chunkpipe_backward_microbatch = chunk_microbatch
+        self.sync_chunkpipe_layer_configs()
+
+    def sync_chunkpipe_layer_configs(self) -> None:
+        """Copy the current schedule position into independently configured layers."""
+        for layer_config in self.layer_config_list:
+            layer_config.chunkpipe_forward = self.config.chunkpipe_forward
+            layer_config.chunkpipe_forward_microbatch = self.config.chunkpipe_forward_microbatch
+            layer_config.chunkpipe_backward_microbatch = self.config.chunkpipe_backward_microbatch
+            layer_config.chunkpipe_chunk_idx_in_group = self.config.chunkpipe_chunk_idx_in_group
+            layer_config.chunkpipe_current_group_size = self.config.chunkpipe_current_group_size
 
     def forward(
         self,
@@ -703,8 +717,11 @@ class HybridStack(MegatronModule):
             else [None] * self.num_layers_per_pipeline_rank
         )
 
+        if self.config.enable_chunkpipe:
+            self.sync_chunkpipe_layer_configs()
+        recompute_for_chunkpipe = should_recompute_chunkpipe(self.config, training=self.training)
         with outer_fp8_context:
-            if self.config.recompute_granularity == 'full' and self.training:
+            if recompute_for_chunkpipe or (self.config.recompute_granularity == 'full' and self.training):
                 recompute_num_layers = (
                     self.config.custom_pipeline_recompute_layers[
                         get_pg_rank(self.pp_group)
@@ -727,6 +744,7 @@ class HybridStack(MegatronModule):
                     cp_layout_state=cp_layout_state,
                     packed_sequence_cp_metadata=packed_sequence_cp_metadata,
                     recompute_num_layers=recompute_num_layers,
+                    recompute_for_chunkpipe=recompute_for_chunkpipe,
                 )
             else:
                 for layer_idx, (physical_layer_idx, layer_config, layer) in enumerate(

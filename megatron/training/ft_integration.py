@@ -75,7 +75,12 @@ def get_rank_monitor_client() -> Optional[Any]:
 
 def setup() -> None:
     """Initialize fault tolerance before initialize_megatron"""
-    args = arguments.parse_args(ignore_unknown_args=True)
+    # A custom entry point may already have parsed options unknown to the stock CLI.
+    args = (
+        global_vars.get_args()
+        if global_vars.is_run_config_initialized()
+        else arguments.parse_args(ignore_unknown_args=True)
+    )
     if not args.enable_ft_package:
         return
 

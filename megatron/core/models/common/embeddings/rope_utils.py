@@ -45,6 +45,26 @@ __all__ = [
 ]
 
 
+def get_chunkpipe_rotary_offset(config: TransformerConfig) -> int:
+    """Return the start position of the current forward or recomputed chunk."""
+    if not config.enable_chunkpipe:
+        return 0
+    if config.sft_chunkpipe_mode:
+        chunk_index = config.chunkpipe_chunk_idx_in_group
+    else:
+        microbatch = (
+            config.chunkpipe_forward_microbatch
+            if config.chunkpipe_forward
+            else config.chunkpipe_backward_microbatch
+        )
+        chunk_index = microbatch % config.chunk_num_per_seq
+    if config.cu_chunks is not None:
+        return config.cu_chunks[chunk_index]
+    if config.chunk_sizes is not None:
+        return sum(config.chunk_sizes[:chunk_index])
+    return chunk_index * config.chunksize
+
+
 def get_pos_emb_on_this_cp_rank(
     pos_emb: Tensor, seq_dim: int, cp_group: torch.distributed.ProcessGroup
 ) -> Tensor:

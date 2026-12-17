@@ -361,9 +361,11 @@ class ModelParallelConfig:
        Defaults to False.
     """
 
-    cross_entropy_fusion_impl: Literal['native', 'te'] = 'native'
+    cross_entropy_fusion_impl: Literal['native', 'te', 'linear'] = 'native'
     """If 'native', MCore based CE loss fusion is used, if 'te', Parallel CE loss
-       from Transformer Engine library is used. Defaults to 'native'.
+       from Transformer Engine library is used. If 'linear', the Loong-Forge
+       linear-cross-entropy fusion consumes hidden states and the output weight
+       directly. Defaults to 'native'.
     """
 
     tp_comm_overlap_disable_qkv: bool = False
@@ -419,6 +421,13 @@ class ModelParallelConfig:
     """Support for variable sequence lengths across microbatches. Setting this communicates the size
         of tensors during pipeline parallelism communication, because of this extra overhead it
         should only be set if the sequence length varies by microbatch within a global batch.
+    """
+
+    chunkpipe_padded_p2p: bool = False
+    """Variable-length ChunkPipe only. Every pipeline P2P message is zero-padded to the largest
+        chunk and the receiver slices it back to the length it already knows from chunk_sizes,
+        so _communicate_shapes (a blocking shape rendezvous on every send/recv) is skipped.
+        Supported by the interleaved ChunkPipe schedule only.
     """
 
     overlap_p2p_comm: bool = False

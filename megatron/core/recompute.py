@@ -13,12 +13,39 @@ from megatron.core.packed_seq_params import PackedSeqParams
 from megatron.core.ssm.mamba_layer_config import MambaLayerConfig
 from megatron.core.tensor_observation import observe_layer_residuals
 from megatron.core.transformer.module import MegatronModule
+from megatron.core.transformer.transformer_config import TransformerConfig
 from megatron.core.transformer.transformer_layer import TransformerLayer
 
 if HAVE_TE:
     from megatron.core.extensions.transformer_engine import te_checkpoint
 else:
     te_checkpoint = None
+
+
+def should_recompute_chunkpipe(config: TransformerConfig, *, training: bool) -> bool:
+    """Select full-layer recompute for the current scheduled ChunkPipe forward."""
+    if not training or not config.enable_chunkpipe:
+        return False
+    if config.recompute_granularity == 'full':
+        raise ValueError("Explicit full activation recomputation is not supported with ChunkPipe.")
+
+    if config.sft_chunkpipe_mode:
+        group_size = config.chunkpipe_current_group_size
+        if group_size <= 0:
+            raise ValueError("ChunkPipe SFT requires the actual group size before model forward.")
+        chunk_idx = config.chunkpipe_chunk_idx_in_group
+    else:
+        group_size = config.chunk_num_per_seq
+        chunk_idx = config.chunkpipe_forward_microbatch % group_size
+
+    recompute = chunk_idx + config.keep_activations_chunks < group_size
+    if recompute and config.fine_grained_activation_offloading:
+        raise ValueError(
+            "Fine-grained activation offloading is not supported with full-layer "
+            "recomputation; the recompute closure does not preserve the offload "
+            "last-layer marker."
+        )
+    return recompute
 
 
 def checkpointed_forward(
@@ -38,6 +65,8 @@ def checkpointed_forward(
     packed_sequence_cp_metadata: object | None = None,
     input_ids: Optional[Tensor] = None,
     recompute_num_layers: Optional[int] = None,
+    *,
+    recompute_for_chunkpipe: bool = False,
     **kwargs,
 ) -> Union[Tensor, Tuple[Tensor, Tensor]]:
     """Forward method with activation checkpointing.
@@ -54,6 +83,8 @@ def checkpointed_forward(
         input_ids (Tensor, optional): Token IDs forwarded to hash-routed MoE layers.
         recompute_num_layers (int, optional): Per-pipeline-stage recompute count resolved by the
             caller. Defaults to ``config.recompute_num_layers``.
+        recompute_for_chunkpipe (bool): Checkpoint each layer independently for a ChunkPipe
+            forward selected by the caller, without using the configured layer window.
         **kwargs: Additional non-specialized arguments forwarded to TransformerLayer.
 
     Returns:
@@ -208,12 +239,8 @@ def checkpointed_forward(
             # (relied on its default=None); restored here for consistency.
             hidden_states, context = cf(*args)
 
-        if self.config.recompute_method == "uniform":
-            if (end - 1 + layer_offset) in extract_layer_indices:
-                intermediate_hidden_states.append(hidden_states)
-        else:
-            if (start + layer_offset) in extract_layer_indices:
-                intermediate_hidden_states.append(hidden_states)
+        if (end - 1 + layer_offset) in extract_layer_indices:
+            intermediate_hidden_states.append(hidden_states)
 
     num_recompute_layers = (
         self.config.recompute_num_layers
@@ -221,7 +248,10 @@ def checkpointed_forward(
         else recompute_num_layers
     )
 
-    if self.config.recompute_method == 'uniform':
+    if recompute_for_chunkpipe:
+        for layer_idx in range(self.num_layers_per_pipeline_rank):
+            chunk_runner(layer_idx, layer_idx + 1, True)
+    elif self.config.recompute_method == 'uniform':
         # Uniformly divide the total number of layers and checkpoint
         # the input activation of each divided chunk.
         layer_idx = 0
