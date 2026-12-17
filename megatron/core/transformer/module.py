@@ -236,7 +236,7 @@ class GraphableMegatronModule(MegatronModule):
             # according to CUDA graph scope.
             self.cuda_graph_backward_dw_wrapper = None
 
-    def init_backward_dw_wrapper(self):
+    def init_backward_dw_wrapper(self, *, shared_experts_in_mlp: bool = False):
         """Initialize ``self.backward_dw_wrapper`` for delayed-wgrad scheduling.
 
         The wrapper coordinates the per-layer wgrad callables (attention
@@ -254,7 +254,7 @@ class GraphableMegatronModule(MegatronModule):
             "Module must be fully constructed (config set) before calling "
             "`init_backward_dw_wrapper`."
         )
-        self.backward_dw_wrapper = _BackwardDWWrapper(self)
+        self.backward_dw_wrapper = _BackwardDWWrapper(self, shared_experts_in_mlp)
 
     def set_te_cuda_graph_backward_dw_wrapper(self):
         """Replace the backward_dw callable with dw cuda graph."""
