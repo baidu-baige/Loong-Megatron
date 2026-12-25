@@ -35,6 +35,7 @@ import_module_list = [
     "megatron.core.transformer.moe.token_dispatcher",
     "megatron.core.transformer.moe.moe_layer",
     "megatron.core.transformer.multi_latent_attention",
+    "megatron.core.models.common.language_module.language_module",
 ]
 
 
@@ -159,3 +160,10 @@ def init_megatron_core_xpu_plugin():
 
     if os.getenv("XMLIR_MOCK_GATED_DELTANET") not in ("false", "0", "False"):
         gated_deltanet._install_gdn_mock_hook()
+
+    if os.getenv("XMLIR_MOCK_LCE") not in ("false", "0", "False"):
+        # Only replace the LCE call site. Other tensor-parallel layers use their own kernels.
+        replace_symbol(
+            "megatron.core.models.common.language_module.language_module._wgrad_gemm",
+            mock_megatron.mock_lce_wgrad,
+        )

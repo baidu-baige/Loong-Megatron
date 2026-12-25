@@ -457,6 +457,18 @@ def mock_reduce_scatter_along_first_dim(
     return output
 
 
+@torch.no_grad()
+def mock_lce_wgrad(
+    out: Tensor, grad_output: Tensor, total_input: Tensor, accumulate: bool = False
+) -> Tensor:
+    """Compute the local LCE weight gradient in the accumulation dtype without TE GEMM."""
+    grad = grad_output.to(out.dtype).t()
+    inputs = total_input.to(out.dtype)
+    if accumulate:
+        return out.add_(grad.mm(inputs))
+    return torch.mm(grad, inputs, out=out)
+
+
 def mock_thd_get_partitioned_indices(cu_seqlens, total_tokens, world_size, rank):
     """
     mock_thd_get_partitioned_indices
