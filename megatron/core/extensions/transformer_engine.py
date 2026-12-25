@@ -3321,9 +3321,9 @@ class TEDotProductAttention(te.pytorch.DotProductAttention):
             needs_padding = qkv_format == "thd" and is_te_min_version("1.7.0")
             if not needs_padding and attn_mask_type in (AttnMaskType.causal, AttnMaskType.no_mask):
                 masks = attention_mask if isinstance(attention_mask, (tuple, list)) else (attention_mask,)
-                # TE padding masks have one query row. A square causal mask is not padding.
+                # One query row identifies a TE padding mask, including an all-valid batch.
                 needs_padding = any(
-                    mask is not None and mask.ndim == 4 and mask.shape[1:3] == (1, 1) and mask.any()
+                    mask is not None and mask.ndim == 4 and mask.shape[1:3] == (1, 1)
                     for mask in masks
                 )
             if needs_padding:
