@@ -1116,6 +1116,36 @@ class TransformerConfig(ModelParallelConfig):
     """[Experimental] Force load balancing with random logits for MoE router, supports naive topk 
     and group-limited topk. This is an experimental feature and only for benchmark."""
 
+    moe_router_force_hotspot_ratio: float = 0.0
+    """For benchmarks, bias this fraction of tokens toward experts on EP rank zero."""
+
+    moe_enable_echo: bool = False
+    """Clone overloaded experts on other expert-parallel ranks."""
+
+    moe_num_echo_experts: Optional[int] = None
+    """Number of spare expert slots across the expert-parallel group."""
+
+    moe_echo_expert_dispatcher_type: Literal["alltoall", "hybridep"] = "hybridep"
+    """Transport used to dispatch cloned experts."""
+
+    moe_echo_algorithm: Literal["greedy", "sinkhorn"] = "sinkhorn"
+    """Planner used to select ECHO replica placements."""
+
+    moe_echo_expert_dispatch_overlap: bool = False
+    """Overlap ECHO expert weight exchange with resident expert computation."""
+
+    moe_echo_log_steps: Optional[str] = None
+    """Comma-separated zero-based training iterations for ECHO placement logs."""
+
+    moe_echo_log_layers: Optional[str] = None
+    """Comma-separated transformer layers for ECHO placement logs."""
+
+    moe_echo_log_file: Optional[str] = None
+    """Path for ECHO placement logs."""
+
+    moe_echo_dump_dir: Optional[str] = None
+    """Directory for per-rank ECHO route count samples."""
+
     moe_router_force_biased: Optional[float] = None
     """Apply random expert bias in normal distribution with specified std
     to router logits. Shared seed across all ranks ensures identical bias.
@@ -1209,6 +1239,18 @@ class TransformerConfig(ModelParallelConfig):
 
     moe_per_layer_logging: bool = False
     """Enable per-layer logging for MoE, currently supports auxiliary loss and z loss."""
+
+    enable_moe_mem_monitor: bool = False
+    """Observe dispatched token counts and CUDA allocator peaks during training."""
+
+    print_moe_mem_monitor_interval: int = 100000
+    """Report MoE memory on every Nth training step."""
+
+    moe_mem_monitor_log: Optional[str] = None
+    """Directory for one MoE memory JSONL log per global rank."""
+
+    moe_mem_monitor_force_print_token_threshold: int = 10000000
+    """Also report whenever the local dispatched token count exceeds this threshold."""
 
     moe_expert_capacity_factor: Optional[float] = None
     """moe_expert_capacity_factor (float): The capacity factor for each expert, None means no token
@@ -2948,6 +2990,89 @@ class TransformerConfig(ModelParallelConfig):
             assert (
                 self.num_moe_experts is not None and self.num_moe_experts > 0
             ), "moe_shortcut_parallel requires MoE to be enabled (num_moe_experts > 0)"
+
+        if self.enable_moe_mem_monitor:
+            if self.print_moe_mem_monitor_interval < 1:
+                raise ValueError("MoE memory monitor interval must be positive.")
+            if self.moe_mem_monitor_force_print_token_threshold < 0:
+                raise ValueError("MoE memory monitor token threshold must be nonnegative.")
+            if (
+                self.cuda_graph_impl != "none"
+                or self.moe_megakernel_backend is not None
+                or self.moe_training_matches_inference
+            ):
+                raise ValueError("MoE memory monitoring requires the eager training dispatcher.")
+
+        if not 0.0 <= self.moe_router_force_hotspot_ratio <= 1.0:
+            raise ValueError("MoE router hotspot ratio must be between zero and one.")
+        if self.moe_router_force_hotspot_ratio and (
+            not self.num_moe_experts
+            or self.moe_num_hash_layers
+            or self.moe_router_topk > self.num_moe_experts // self.expert_model_parallel_size
+        ):
+            raise ValueError("MoE router hotspot forcing requires learned routing and enough experts per EP rank.")
+
+        if self.moe_echo_expert_dispatch_overlap and not self.moe_enable_echo:
+            raise ValueError("ECHO weight dispatch overlap requires ECHO routing.")
+        if self.moe_enable_echo:
+            if self.moe_echo_expert_dispatcher_type not in ("alltoall", "hybridep"):
+                raise ValueError("ECHO weight transport must be alltoall or hybridep.")
+            if self.moe_echo_expert_dispatcher_type == "hybridep":
+                from megatron.core.transformer.moe.fused_a2a import HAVE_HYBRIDEP
+
+                if not self.bf16:
+                    raise ValueError("ECHO HybridEP weight dispatch requires BF16 experts.")
+                if not HAVE_HYBRIDEP:
+                    raise ImportError("ECHO HybridEP requires deep_ep.HybridEPBuffer.")
+            if (
+                self.moe_token_dispatcher_type not in ("allgather", "alltoall", "flex")
+                or (
+                    self.moe_token_dispatcher_type == "flex"
+                    and self.moe_flex_dispatcher_backend not in ("deepep", "hybridep")
+                )
+                or self.expert_model_parallel_size < 2
+                or (self.tensor_model_parallel_size > 1 and not self.sequence_parallel)
+                or self.gtp_weight_remat_size != 1
+                or self.expert_gtp_weight_remat_size != 1
+                or not self.num_moe_experts
+            ):
+                raise ValueError(
+                    "ECHO requires allgather, alltoall, or Flex (DeepEP/HybridEP) token dispatch "
+                    "with EP >= 2, sequence parallelism for attention TP, and no GTP weight sharding."
+                )
+            if (
+                not self.moe_num_echo_experts
+                or self.moe_num_echo_experts % self.expert_model_parallel_size
+                or self.moe_num_echo_experts < 0
+            ):
+                raise ValueError("ECHO spare expert count must be a positive multiple of EP size.")
+            if self.moe_echo_algorithm not in ("greedy", "sinkhorn"):
+                raise ValueError("ECHO algorithm must be greedy or sinkhorn.")
+            if (
+                self.fp8_param or self.fp4 or self.moe_latent_size
+                or self.moe_megakernel_backend
+                or self.moe_virtual_expert_load_balance or self.cuda_graph_impl != "none"
+                or self.overlap_moe_expert_parallel_comm or self.delay_wgrad_compute
+                or self.moe_expert_rank_capacity_factor is not None
+                or self.moe_use_grouped_tensor or self.moe_single_grouped_weight
+                or self.moe_paged_stash
+                or self.activation_func_clamp_value is not None
+                or self.activation_func_tanh_clamp_scale is not None
+                or self.glu_linear_offset != 0 or self.moe_mlp_glu_interleave_size
+            ):
+                raise ValueError("ECHO requires eager experts with unquantized primary weights and standard layouts.")
+            if self.fp8 and (
+                not self.bf16 or not self.gradient_accumulation_fusion or not self.moe_grouped_gemm
+            ):
+                raise ValueError("ECHO FP8 compute requires BF16 weights and fused grouped expert gradients.")
+            if self.moe_echo_expert_dispatch_overlap and self.add_bias_linear:
+                raise ValueError("Disable ECHO weight dispatch overlap when expert bias is enabled.")
+            if self.moe_echo_expert_dispatch_overlap and (
+                self.recompute_granularity == "selective" and "moe_act" in self.recompute_modules
+                or self.fine_grained_activation_offloading
+                and {"expert_fc1", "moe_act", "dispatched_input"}.intersection(self.offload_modules)
+            ):
+                raise ValueError("ECHO weight overlap cannot offload or replay expert compute activations.")
 
         if self.moe_virtual_expert_load_balance:
             if self.moe_megakernel_backend == "mok":

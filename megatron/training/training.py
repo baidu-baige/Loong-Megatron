@@ -3754,6 +3754,11 @@ def training_log(
             total_loss_dict=total_loss_dict,
         )
 
+        if cfg.model.transformer.moe_echo_dump_dir is not None:
+            from megatron.core.transformer.moe.echo import dump_echo_statistics
+
+            dump_echo_statistics(iteration)
+
     # Log MTP metrics.
     if cfg.model.transformer.mtp_num_layers is not None:
         mtp_loss_scale = 1 / (num_microbatches or get_num_microbatches())

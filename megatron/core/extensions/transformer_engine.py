@@ -3515,6 +3515,9 @@ if HAVE_TE and is_te_min_version("1.9.0.dev0"):
             for index in range(self.num_gemms - self.num_virtual_experts, self.num_gemms):
                 self.register_parameter(f"weight{index}", None)
                 self.param_init_meta.pop(f"weight{index}", None)
+                if f"bias{index}" in self._parameters:
+                    self.register_parameter(f"bias{index}", None)
+                    self.param_init_meta.pop(f"bias{index}", None)
             super().reset_parameters(defer_init=defer_init)
 
         def will_execute_quantized(self, is_context_quantized: bool) -> bool:
@@ -3525,7 +3528,7 @@ if HAVE_TE and is_te_min_version("1.9.0.dev0"):
 
         def forward(self, x, m_splits):
             """Forward."""
-            if self.num_virtual_experts:
+            if self.num_virtual_experts or getattr(self.config, "moe_enable_echo", False):
                 # Virtual slot contents may change between microbatches; TE must not cache their
                 # quantized weights based on the owned experts' first-microbatch marker.
                 _is_first_microbatch = None
