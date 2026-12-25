@@ -41,6 +41,7 @@ from megatron.core.tensor_parallel.mappings import (
     scatter_to_sequence_parallel_region,
 )
 from megatron.core.transformer.attention import Attention
+from megatron.core.transformer.chunkpipe import get_decoder_chunk
 from megatron.core.transformer.enums import AttnMaskType
 from megatron.core.transformer.mla_qk_norm_config import QKNormConfigResolver
 from megatron.core.transformer.spec_utils import ModuleSpec, build_module
@@ -474,10 +475,13 @@ class AbsorbedMLASelfAttention(Attention):
         rotary_pos_cos = None
         rotary_pos_sin = None
         packed_seq = packed_seq_params is not None and packed_seq_params.qkv_format == 'thd'
+        decoder_chunk = get_decoder_chunk()
         if self.use_rope:
             rotary_seq_len = self.rotary_pos_emb.get_rotary_seq_len(
                 inference_context, None, hidden_states, self.config, packed_seq_params
             )
+            if decoder_chunk is not None:
+                rotary_seq_len = decoder_chunk.rotary_length or decoder_chunk.end
             if self.config.rope_type == "rope":
                 rotary_pos_emb = self.rotary_pos_emb(rotary_seq_len, packed_seq=packed_seq)
             else:
@@ -687,6 +691,8 @@ class AbsorbedMLASelfAttention(Attention):
                     sequence_start = inference_context.sequence_len_offset
                     sequence_end = sequence_start + q_len
                     rotary_pos_emb = rotary_pos_emb[sequence_start:sequence_end]
+                elif decoder_chunk is not None:
+                    rotary_pos_emb = decoder_chunk.rotary_rows(rotary_pos_emb)
                 elif packed_seq_params is None or runtime_cp_group.size() == 1:
                     # Shorten rotary_pos_emb to the sequence length when inference_params
                     # is not provided. This makes sure we can run forward directly with
@@ -917,6 +923,12 @@ class AbsorbedMLASelfAttention(Attention):
         assert q_compressed.is_contiguous()
         assert kv_compressed.is_contiguous()
         v_up_weight = self._get_v_up_weight()
+        decoder_chunk = get_decoder_chunk()
+        if decoder_chunk is not None:
+            # Absorbed MLA shares one compressed tensor between keys and values.
+            kv_compressed = decoder_chunk.extend_keys(
+                self, kv_compressed, accumulate_gradients_fp32=True
+            )
 
         # ==================================
         # Core attention computation

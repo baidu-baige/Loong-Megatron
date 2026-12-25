@@ -21,6 +21,17 @@ from megatron.core.utils import (
 logger = logging.getLogger(__name__)
 
 
+class PackedLossSequence:
+    """Per-source scalar losses that must be backwarded separately and in order."""
+
+    __slots__ = ("losses",)
+
+    def __init__(self, losses):
+        self.losses = tuple(losses)
+        if not self.losses:
+            raise ValueError("PackedLossSequence requires at least one loss")
+
+
 class ScheduleNodeInputWrapper(torch.Tensor):
     """Storage-free autograd leaf for a ScheduleNode input.
 

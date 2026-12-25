@@ -380,6 +380,24 @@ class TransformerConfig(ModelParallelConfig):
     experimental_attention_variant_loss_scale_func: Optional[Callable[[torch.Tensor], None]] = None
     """Optional hook for experimental attention variants to receive the main loss scale."""
 
+    enable_chunkpipe: bool = False
+    """Run the GPT decoder on consecutive chunks with differentiable KV prefixes."""
+
+    chunksize: Optional[int] = None
+    """Fixed ChunkPipe chunk size. The last chunk can be shorter."""
+
+    chunk_sizes: Optional[List[int]] = None
+    """Explicit ChunkPipe chunk lengths summing to the input sequence length."""
+
+    chunkpipe_variable_p2p: Literal["shapes", "padded"] = field(default="shapes", kw_only=True)
+    """Transmit native chunk shapes or pad each P2P message to the largest chunk."""
+
+    chunkpipe_streaming_p2p: bool = field(default=False, kw_only=True)
+    """Forward decoder chunks across pipeline stages as each becomes ready."""
+
+    keep_activations_chunks: Optional[int] = None
+    """Number of final chunks to keep without recomputation. None keeps all chunks."""
+
     ####################
     # DSA
     ####################
@@ -2060,6 +2078,51 @@ class TransformerConfig(ModelParallelConfig):
         details.
         """
         super().__post_init__()
+        if self.chunkpipe_variable_p2p not in ("shapes", "padded"):
+            raise ValueError("ChunkPipe P2P mode must be shapes or padded.")
+        if self.chunkpipe_streaming_p2p and (
+            not self.enable_chunkpipe or self.pipeline_model_parallel_size < 2
+        ):
+            raise ValueError("Streaming ChunkPipe requires ChunkPipe and pipeline parallelism.")
+        if self.enable_chunkpipe:
+            if self.chunksize is None and self.chunk_sizes is None:
+                raise ValueError("ChunkPipe requires either chunksize or chunk_sizes.")
+            if self.keep_activations_chunks is not None and self.keep_activations_chunks < 0:
+                raise ValueError("keep_activations_chunks must be non-negative.")
+            for unsupported, description in (
+                (self.use_ring_exchange_p2p, "ring-exchange communication"),
+                (self.mtp_standalone, "standalone MTP pipeline stages"),
+                (
+                    self.context_parallel_size > 1
+                    and (self.attention_cp_layout != "zigzag" or self.experimental_attention_variant is not None),
+                    "context parallelism outside native zigzag attention",
+                ),
+                (self.experimental_attention_variant not in (None, "dsa"), "experimental attention"),
+                (
+                    self.experimental_attention_variant == "dsa"
+                    and (
+                        not self.multi_latent_attention
+                        or self.dsa_kernel_backend not in (None, "none")
+                        or self.dsa_indexer_kpool > 1
+                    ),
+                    "DSA outside the MLA PyTorch backend with unpooled keys",
+                ),
+                (self.window_size is not None, "sliding-window attention"),
+                (self.softmax_type != "vanilla", "nonstandard attention softmax"),
+                (self.apply_query_key_layer_scaling, "query-key layer scaling"),
+                (self.fp8 or self.fp4, "quantized training"),
+                (self.overlap_moe_expert_parallel_comm, "overlapped MoE"),
+                (self.cuda_graph_impl != "none", "CUDA graphs"),
+                (self.recompute_granularity is not None, "transformer recomputation"),
+                (self.moe_z_loss_coeff is not None, "MoE router z-loss"),
+                (self.moe_expert_capacity_factor is not None, "MoE capacity limits"),
+                (self.keep_activations_chunks is not None and
+                 (self.attention_dropout != 0.0 or self.hidden_dropout != 0.0),
+                 "dropout with chunk recomputation"),
+                (self.multi_latent_attention and self.apply_rope_fusion, "fused MLA rotary"),
+            ):
+                if unsupported:
+                    raise ValueError(f"ChunkPipe does not support {description}.")
         if self.rmsnorm_impl not in ("te", "liger"):
             raise ValueError(f"rmsnorm_impl must be 'te' or 'liger', not {self.rmsnorm_impl!r}.")
         for unsupported, requirement in (

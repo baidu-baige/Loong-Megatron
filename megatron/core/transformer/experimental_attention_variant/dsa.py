@@ -26,6 +26,7 @@ from megatron.core.process_groups_config import (
     warn_global_process_group_fallback,
 )
 from megatron.core.tensor_parallel.mappings import gather_from_sequence_parallel_region
+from megatron.core.transformer.chunkpipe import full_decoder_replay_phase, get_decoder_chunk
 from megatron.core.transformer.enums import AttnMaskType
 from megatron.core.transformer.experimental_attention_variant import (
     dsa_indexer_loss,
@@ -52,8 +53,36 @@ except ImportError:
     hadamard_transform = None
 
 
-class _DSAIndexShareCarrier:
+class DSAIndexShareCarrier:
     """Per-forward DSA index-share carrier for non-packed activation recompute."""
+
+
+_DSAIndexShareCarrier = DSAIndexShareCarrier
+_INDEX_SHARE_TOPK_ATTR = "_dsa_index_share_topk_holder"
+
+
+def get_dsa_index_share_topk_holder(
+    packed_seq_params=None,
+    index_share_carrier=None,
+    skip_topk=False,
+    layer_number=None,
+    source_layer=None,
+):
+    """Get the forward-scoped top-k cache used by native and custom DSA layers."""
+    carrier = packed_seq_params if packed_seq_params is not None else index_share_carrier
+    if carrier is None:
+        carrier = _CURRENT_DSA_INDEX_SHARE_CARRIER.get()
+    if carrier is None:
+        if skip_topk:
+            raise ValueError(
+                f"DSA layer {layer_number} needs a carrier for top-k from layer {source_layer}."
+            )
+        return None
+    holder = getattr(carrier, _INDEX_SHARE_TOPK_ATTR, None)
+    if holder is None:
+        holder = {}
+        setattr(carrier, _INDEX_SHARE_TOPK_ATTR, holder)
+    return holder
 
 
 _CURRENT_DSA_INDEX_SHARE_CARRIER: ContextVar[Optional[object]] = ContextVar(
@@ -61,14 +90,22 @@ _CURRENT_DSA_INDEX_SHARE_CARRIER: ContextVar[Optional[object]] = ContextVar(
 )
 
 
+def get_current_dsa_index_share_carrier() -> Optional[object]:
+    """Return the active non-packed DSA carrier for a recompute closure to capture."""
+    return _CURRENT_DSA_INDEX_SHARE_CARRIER.get()
+
+
 @contextmanager
-def _dsa_index_share_carrier_scope(carrier: object) -> Iterator[None]:
+def dsa_index_share_carrier_scope(carrier: object) -> Iterator[None]:
     """Expose one non-packed forward's index-share carrier to its checkpoint closures."""
     token = _CURRENT_DSA_INDEX_SHARE_CARRIER.set(carrier)
     try:
         yield
     finally:
         _CURRENT_DSA_INDEX_SHARE_CARRIER.reset(token)
+
+
+_dsa_index_share_carrier_scope = dsa_index_share_carrier_scope
 
 
 def _dsa_sparse_core_scale(total_real_tokens, seqlen_squared_sum, dsa_indexer_topk):
@@ -175,7 +212,7 @@ def source_dsa_compute_layer(layer_number: int, skip_topk_offset: int, topk_freq
     return layer_number - ((layer_number - skip_topk_offset) % topk_freq)
 
 
-def _unfused_absorbed_dsa_fn(
+def _dense_unfused_absorbed_dsa_fn(
     query: torch.Tensor,
     key: torch.Tensor,
     topk_indices: torch.Tensor,
@@ -221,14 +258,130 @@ def _unfused_absorbed_dsa_fn(
 
     attention_scores = attention_scores + index_mask.unsqueeze(1)
     valid_index_mask = torch.isfinite(index_mask)
+    full_length = skv
+    decoder_chunk = get_decoder_chunk()
+    if decoder_chunk is not None:
+        full_length = decoder_chunk.sequence_length
+    # Keep the softmax reduction and value GEMM width independent of ChunkPipe
+    # row boundaries. The unpadded full path uses the same canonical width.
+    canonical_width = max(384, ((full_length + 127) // 128) * 128)
+    if canonical_width > skv:
+        extra = canonical_width - skv
+        attention_scores = torch.cat(
+            (
+                attention_scores,
+                attention_scores.new_full(
+                    (*attention_scores.shape[:-1], extra), float("-inf")
+                ),
+            ),
+            dim=-1,
+        )
+        valid_index_mask = torch.cat(
+            (valid_index_mask, valid_index_mask.new_zeros((*valid_index_mask.shape[:-1], extra))),
+            dim=-1,
+        )
     attention_scores = dsa_masking.masked_softmax(
-        attention_scores.float(), valid_index_mask.unsqueeze(1).expand(b, np, sq, skv), dim=-1
+        attention_scores.float(),
+        valid_index_mask.unsqueeze(1).expand(b, np, sq, canonical_width),
+        dim=-1,
     )
 
-    # Latent value is the first v_channels slice of absorbed key cache.
-    value = key[..., :v_channels].permute(1, 2, 0, 3)  # [b,1,skv,v]
-    output = torch.matmul(attention_scores.to(value.dtype), value)  # [b,np,sq,v]
+    # Latent value is the first v_channels slice of absorbed key cache. The
+    # shared prefix may be kept in FP32 for gradient accumulation, while the
+    # arithmetic still uses the activation dtype used by the unchunked path.
+    value = key[..., :v_channels].permute(1, 2, 0, 3).to(query.dtype)  # [b,1,skv,v]
+    if canonical_width > value.size(-2):
+        value = torch.cat(
+            (
+                value,
+                value.new_zeros(
+                    (*value.shape[:-2], canonical_width - value.size(-2), value.shape[-1])
+                ),
+            ),
+            dim=-2,
+        )
+    output = torch.matmul(attention_scores.to(query.dtype), value)  # [b,np,sq,v]
     return output.permute(2, 0, 1, 3).contiguous()
+
+
+def _unfused_absorbed_dsa_fn(
+    query: torch.Tensor,
+    key: torch.Tensor,
+    topk_indices: torch.Tensor,
+    softmax_scale: float,
+    v_channels: int,
+    mask: Optional[torch.Tensor] = None,
+    varlen_starts: Optional[torch.Tensor] = None,
+    varlen_ends: Optional[torch.Tensor] = None,
+    key_positions: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    """Sparse attention with reductions confined to the head and top-k axes."""
+    sq, b, np, hn = query.size()
+    skv = key.size(0)
+    if b != 1 or topk_indices.size(0) != b or topk_indices.size(1) != sq:
+        return _dense_unfused_absorbed_dsa_fn(
+            query,
+            key,
+            topk_indices,
+            softmax_scale,
+            v_channels,
+            mask=mask,
+            varlen_starts=varlen_starts,
+            varlen_ends=varlen_ends,
+            key_positions=key_positions,
+        )
+    assert key.size(2) == 1, "Absorbed DSA expects MQA key head dimension = 1"
+    assert key.size(-1) >= v_channels, "key last dim must contain latent value channels"
+    row_mask, varlen_starts, varlen_ends, key_positions = (
+        dsa_masking.prepare_sparse_mask_context(
+            mask=mask,
+            varlen_starts=varlen_starts,
+            varlen_ends=varlen_ends,
+            key_positions=key_positions,
+            sq=sq,
+            sk=skv,
+            b=b,
+            device=query.device,
+        )
+    )
+    query_f = query.float()
+    key_f = key.float()
+    topk_width = topk_indices.size(-1)
+    outputs = []
+    for s0 in range(0, sq, 128):
+        s1 = min(s0 + 128, sq)
+        indices = topk_indices[0, s0:s1].to(dtype=torch.int64, device=query.device)
+        valid = indices >= 0
+        safe_indices = indices.clamp_min(0).clamp_max(skv - 1)
+        selected = key_f[:, 0, 0, :].index_select(
+            0, safe_indices.reshape(-1)
+        ).view(s1 - s0, topk_width, hn)
+        scores = (
+            query_f[s0:s1, 0, :, None, :] * selected[:, None, :, :]
+        ).sum(dim=-1) * softmax_scale
+        valid, mask_bias = dsa_masking.gather_sparse_topk_validity_and_bias(
+            idx_topk=safe_indices,
+            valid_t=valid,
+            bi=0,
+            s0=s0,
+            s1=s1,
+            row_mask=row_mask,
+            varlen_starts=varlen_starts,
+            varlen_ends=varlen_ends,
+            key_positions=key_positions,
+            dtype=torch.float32,
+        )
+        if mask_bias is not None:
+            scores = scores + mask_bias[:, None, :]
+        scores = scores.masked_fill(~valid[:, None, :], float("-inf"))
+        probabilities = dsa_masking.masked_softmax(
+            scores, valid[:, None, :].expand(s1 - s0, np, topk_width), dim=-1
+        )
+        probabilities = probabilities.to(query.dtype).float()
+        values = selected[..., :v_channels]
+        out = (probabilities[..., :, None] * values[:, None, :, :]).sum(dim=2)
+        outputs.append(out.to(query.dtype).unsqueeze(1))
+    return torch.cat(outputs, dim=0)
 
 
 def _run_sparse_attention(
@@ -289,7 +442,24 @@ def _run_sparse_attention(
                 key_positions=key_positions,
             )
         assert output is not None
-        output = torch.einsum("sbhc,hdc->sbhd", output, up_v_weight).contiguous()
+        rows = output.shape[0]
+        decoder_chunk = get_decoder_chunk()
+        full_length = decoder_chunk.sequence_length if decoder_chunk is not None else rows
+        aligned_rows = max(256, ((full_length + 255) // 256) * 256)
+        padded_output = output
+        if aligned_rows != rows:
+            padded_output = torch.cat(
+                (
+                    output,
+                    output.new_zeros(
+                        (aligned_rows - rows, *output.shape[1:])
+                    ),
+                ),
+                dim=0,
+            )
+        output = torch.einsum("sbhc,hdc->sbhd", padded_output, up_v_weight).contiguous()
+        if aligned_rows != rows:
+            output = output[:rows].contiguous()
         output = output.view(output.size(0), output.size(1), -1)
         return output
 
@@ -892,6 +1062,16 @@ def _compute_index_scores(
     return index_scores
 
 
+def fused_qk_topk_naive_thd(q, k, weights, index_topk, cu_seqlens_q, cu_seqlens_kv, ratio):
+    """Return segment-local compressed-key indices in the packed reference path."""
+    from .csa_utils.packed_sparse_attention import reference_packed_indexer_topk
+
+    indices = reference_packed_indexer_topk(
+        q, k, weights, index_topk, cu_seqlens_q, cu_seqlens_kv, ratio
+    )
+    return None, indices.long()
+
+
 def fused_qk_topk_naive(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -931,7 +1111,20 @@ def fused_qk_topk_naive(
     # =========================================
     topk_k = min(index_topk, sk)
     if topk_k > 0:
-        topk_scores, topk_indices = index_scores.topk(topk_k, dim=-1)
+        decoder_chunk = get_decoder_chunk()
+        if decoder_chunk is None or sk == decoder_chunk.sequence_length:
+            topk_scores, topk_indices = index_scores.topk(topk_k, dim=-1)
+        else:
+            # The reference Top-K can select different equal-score keys when the
+            # column count changes. Preserve its full-source width for selection,
+            # while scoring and retaining only the real KV prefix.
+            full_length = decoder_chunk.sequence_length
+            masked_future = torch.nn.functional.pad(
+                index_scores, (0, full_length - sk), value=float("-inf")
+            )
+            topk_scores, topk_indices = masked_future.topk(min(index_topk, full_length), dim=-1)
+            topk_scores = topk_scores[..., :topk_k]
+            topk_indices = topk_indices[..., :topk_k]
         topk_indices = topk_indices.masked_fill(topk_scores == float("-inf"), -1)
     else:
         topk_indices = torch.empty(
@@ -2540,14 +2733,20 @@ class DSAIndexer(MegatronModule):
         # Prepare RoPE params
         # =========================================
         if self.use_rope:
-            rotary_seq_len = self.rotary_pos_emb.get_rotary_seq_len(
-                None, None, x, self.config, packed_seq_params
-            )
+            decoder_chunk = get_decoder_chunk()
+            if decoder_chunk is None:
+                rotary_seq_len = self.rotary_pos_emb.get_rotary_seq_len(
+                    None, None, x, self.config, packed_seq_params
+                )
+            else:
+                rotary_seq_len = decoder_chunk.rotary_length or decoder_chunk.end
             if self.config.rope_type == "rope":
                 rotary_pos_emb = self.rotary_pos_emb(rotary_seq_len, packed_seq=packed_seq)
                 mscale = 1.0
             else:
                 rotary_pos_emb, mscale = self.rotary_pos_emb(rotary_seq_len, packed_seq=packed_seq)
+            if decoder_chunk is not None:
+                rotary_pos_emb = decoder_chunk.rotary_rows(rotary_pos_emb)
         else:
             # NoPE: no rotary embedding; _apply_rope is a no-op.
             rotary_pos_emb = None
@@ -2724,7 +2923,7 @@ class DSAIndexer(MegatronModule):
         return topk_indices
 
 
-def unfused_dsa_fn(
+def _dense_unfused_dsa_fn(
     query,
     key,
     value,
@@ -2872,6 +3071,109 @@ def unfused_dsa_fn(
     return output
 
 
+def unfused_dsa_fn(
+    query,
+    key,
+    value,
+    topk_indices,
+    softmax_scale,
+    mask: Optional[torch.Tensor] = None,
+    varlen_starts: Optional[torch.Tensor] = None,
+    varlen_ends: Optional[torch.Tensor] = None,
+    key_positions: Optional[torch.Tensor] = None,
+):
+    """Sparse attention whose reductions do not select kernels by chunk length."""
+    if value is None:
+        raise NotImplementedError("DSAttention unfused path requires value tensor.")
+
+    query_sbhd, query_was_thd = dsa_layout.ensure_sbhd(query, "query")
+    key_sbhd, _ = dsa_layout.ensure_sbhd(key, "key")
+    value_sbhd, _ = dsa_layout.ensure_sbhd(value, "value")
+    sq, b, np, hn = query_sbhd.size()
+    skv, _, nk, _ = key_sbhd.size()
+    hnv = value_sbhd.size(3)
+    nv = value_sbhd.size(2)
+    if nk not in (1, np) or nv not in (1, np):
+        return _dense_unfused_dsa_fn(
+            query,
+            key,
+            value,
+            topk_indices,
+            softmax_scale,
+            mask=mask,
+            varlen_starts=varlen_starts,
+            varlen_ends=varlen_ends,
+            key_positions=key_positions,
+        )
+
+    row_mask, varlen_starts, varlen_ends, key_positions = (
+        dsa_masking.prepare_sparse_mask_context(
+            mask=mask,
+            varlen_starts=varlen_starts,
+            varlen_ends=varlen_ends,
+            key_positions=key_positions,
+            sq=sq,
+            sk=skv,
+            b=b,
+            device=query.device,
+        )
+    )
+    query_f = query_sbhd.float()
+    key_f = key_sbhd.float()
+    value_f = value_sbhd.float()
+    output = torch.empty((sq, b, np * hnv), dtype=query.dtype, device=query.device)
+    topk_width = topk_indices.size(-1)
+    for bi in range(b):
+        key_b = key_f[:, bi].expand(skv, np, hn)
+        value_b = value_f[:, bi].expand(skv, np, hnv)
+        flat_key = key_b.permute(1, 0, 2).reshape(np * skv, hn)
+        flat_value = value_b.permute(1, 0, 2).reshape(np * skv, hnv)
+        head_offsets = (
+            torch.arange(np, device=query.device, dtype=torch.int64).view(1, -1, 1) * skv
+        )
+        for s0 in range(0, sq, 128):
+            s1 = min(s0 + 128, sq)
+            indices = topk_indices[bi, s0:s1].to(dtype=torch.int64, device=query.device)
+            valid_t = indices >= 0
+            safe_indices = indices.clamp_min(0).clamp_max(skv - 1)
+            flat_indices = safe_indices.unsqueeze(0) + head_offsets[:, s0:s1, :]
+            selected_key = flat_key.index_select(
+                0, flat_indices.reshape(-1)
+            ).view(np, s1 - s0, topk_width, hn)
+            selected_value = flat_value.index_select(
+                0, flat_indices.reshape(-1)
+            ).view(np, s1 - s0, topk_width, hnv)
+            scores = (
+                query_f[s0:s1, bi].transpose(0, 1)[:, :, None, :] * selected_key
+            ).sum(dim=-1) * softmax_scale
+            valid_2d, mask_bias = dsa_masking.gather_sparse_topk_validity_and_bias(
+                idx_topk=safe_indices,
+                valid_t=valid_t,
+                bi=bi,
+                s0=s0,
+                s1=s1,
+                row_mask=row_mask,
+                varlen_starts=varlen_starts,
+                varlen_ends=varlen_ends,
+                key_positions=key_positions,
+                dtype=torch.float32,
+            )
+            if mask_bias is not None:
+                scores = scores + mask_bias.unsqueeze(0)
+            valid_mask = valid_2d.unsqueeze(0).expand(np, s1 - s0, topk_width)
+            scores = scores.masked_fill(~valid_mask, float("-inf"))
+            probabilities = dsa_masking.masked_softmax(
+                scores, valid_mask, dim=-1
+            ).to(query.dtype).float()
+            out = (
+                probabilities[..., :, None] * selected_value
+            ).sum(dim=2).transpose(0, 1).reshape(s1 - s0, np * hnv)
+            output[s0:s1, bi] = out.to(query.dtype)
+    if query_was_thd:
+        output = output.squeeze(1)
+    return output
+
+
 class DSAttention(MegatronModule):
     """
     This module implements sparse attention mechanism using an DSA Indexer to compute top-k
@@ -2953,8 +3255,8 @@ class DSAttention(MegatronModule):
 
     consumes_absorbed_v_up_projection = True
     requires_dsa_inputs = True
-    _HOLDER_ATTR = "_dsa_index_share_topk_holder"
     _LENGTH_HOLDER_ATTR = "_dsa_index_share_topk_length_holder"
+    is_mtp_layer = False
 
     def __init__(
         self,
@@ -3024,11 +3326,7 @@ class DSAttention(MegatronModule):
     ) -> dict[int, torch.Tensor]:
         """Return the per-forward top-k holder for DSA index sharing."""
         carrier = self._get_index_share_carrier(packed_seq_params, attention_mask)
-        holder = getattr(carrier, self._HOLDER_ATTR, None)
-        if holder is None:
-            holder = {}
-            setattr(carrier, self._HOLDER_ATTR, holder)
-        return holder
+        return get_dsa_index_share_topk_holder(None, carrier)
 
     def _get_index_share_topk_length_holder(
         self,
@@ -3130,6 +3428,11 @@ class DSAttention(MegatronModule):
 
         sq, b, _, _ = query.size()
         local_sequence_rows = x.size(0)
+        decoder_chunk = get_decoder_chunk()
+        if decoder_chunk is not None:
+            disallowed = ~decoder_chunk.allowed_attention(query.device, attention_mask)
+            attention_mask = disallowed.expand(b, 1, sq, key.size(0))
+            attn_mask_type = None
 
         cp_group, runtime_pg_collection = self._resolve_runtime_process_groups(packed_seq_params)
         cp_size = get_pg_size(cp_group)
@@ -3327,9 +3630,21 @@ class DSAttention(MegatronModule):
         indexer_loss_coeff = self.config.dsa_indexer_loss_coeff or 0.0
         computes_topk = not self.skip_topk
         use_indexer_loss = (
-            self.training and torch.is_grad_enabled() and indexer_loss_coeff > 0 and computes_topk
+            self.training
+            and torch.is_grad_enabled()
+            and indexer_loss_coeff > 0
+            and computes_topk
+            # The full graph owns the auxiliary loss even when chunks are retained.
+            and not (decoder_chunk is not None and decoder_chunk.full_decoder_replay)
         )
         _is_kpool = self.indexer is not None and getattr(self.indexer, "index_kpool", 1) > 1
+        # Backward replay still needs the auxiliary gradient, but the forward
+        # pass already recorded the loss for this layer.
+        track_indexer_loss = (
+            use_indexer_loss
+            and full_decoder_replay_phase() != 2
+            and (decoder_chunk is None or not decoder_chunk.replaying)
+        )
         if use_indexer_loss and _is_kpool:
             raise NotImplementedError(
                 "DSA indexer loss is not supported with kpool selection; set "
@@ -3365,6 +3680,15 @@ class DSAttention(MegatronModule):
         query_valid_rows = dsa_masking.extract_query_valid_rows_from_packed_seq_params(
             packed_seq_params, b=b, sq=sq, device=query.device
         )
+        chunk_loss_weight = 1.0
+        if decoder_chunk is not None:
+            if decoder_chunk.row_valid is not None:
+                valid = decoder_chunk.row_valid
+                query_valid_rows = valid[decoder_chunk.start : decoder_chunk.end].unsqueeze(0)
+                if not self.config.calculate_per_token_loss:
+                    chunk_loss_weight = query_valid_rows.sum() / valid.sum().clamp_min(1)
+            elif not self.config.calculate_per_token_loss:
+                chunk_loss_weight = sq / decoder_chunk.sequence_length
         use_fused_kernels = dsa_kernels.use_fused_dsa_kernels(self.config)
         sparse_indexer_loss = self.config.dsa_indexer_use_sparse_loss
         use_local_indexer_varlen = (
@@ -3421,6 +3745,8 @@ class DSAttention(MegatronModule):
             assert self.indexer is not None
             with torch.enable_grad() if use_indexer_loss else torch.no_grad():
                 q, k, weights = self.indexer.forward_before_topk(x, qr, packed_seq_params)
+                if decoder_chunk is not None:
+                    k = decoder_chunk.extend_keys(self.indexer, k)
                 if cp_size > 1 and k.size(0) in local_cp_kv_lens:
                     if kv_reorder_idx is None:
                         kv_reorder_idx = _build_kv_reorder_idx(k.size(0))
@@ -3527,14 +3853,15 @@ class DSAttention(MegatronModule):
             if use_indexer_loss:
                 if indexer_loss is None:
                     raise RuntimeError("Fused DSA attention did not produce a valid indexer loss.")
-                DSAIndexerLossLoggingHelper.save_loss_to_tracker(
-                    loss=indexer_loss,
-                    raw_loss=indexer_loss / indexer_loss_coeff,
-                    layer_number=self.layer_number,
-                    num_layers=self.config.num_layers,
-                    reduce_group=indexer_reduce_group,
-                    avg_group=indexer_avg_group,
-                )
+                if track_indexer_loss:
+                    DSAIndexerLossLoggingHelper.save_loss_to_tracker(
+                        loss=indexer_loss,
+                        raw_loss=indexer_loss / indexer_loss_coeff,
+                        layer_number=self.layer_number + self.config.num_layers * self.is_mtp_layer,
+                        num_layers=self.config.num_layers + (self.config.mtp_num_layers or 0),
+                        reduce_group=indexer_reduce_group,
+                        avg_group=indexer_avg_group,
+                    )
                 output = DSAIndexerLossAutoScaler.apply(output, indexer_loss)
             return _normalize_dsattention_output_rank(output, x.ndim)
 
@@ -3613,13 +3940,14 @@ class DSAttention(MegatronModule):
             # No TP-local top-k slicing here: the guard above forbids the indexer loss
             # under sequence-local TP query shards, so the top-k rows are already global.
 
+            indexer_loss = indexer_loss * chunk_loss_weight
             # Save indexer loss for logging.
-            if indexer_loss_coeff > 0:
+            if track_indexer_loss:
                 DSAIndexerLossLoggingHelper.save_loss_to_tracker(
                     loss=indexer_loss,
                     raw_loss=indexer_loss / indexer_loss_coeff,
-                    layer_number=self.layer_number,
-                    num_layers=self.config.num_layers,
+                    layer_number=self.layer_number + self.config.num_layers * self.is_mtp_layer,
+                    num_layers=self.config.num_layers + (self.config.mtp_num_layers or 0),
                     reduce_group=indexer_reduce_group,
                     avg_group=indexer_avg_group,
                 )

@@ -469,6 +469,9 @@ class ModelParallelConfig:
         should only be set if the sequence length varies by microbatch within a global batch.
     """
 
+    reduce_variable_seq_shape_p2p_comm: bool = field(default=False, kw_only=True)
+    """Send a padded SBH payload with an inline length instead of exchanging shapes."""
+
     overlap_p2p_comm: bool = False
     """When True some of the peer to peer communication for pipeline parallelism will overlap with
        computation. Must be False if batch_p2p_comm is true.

@@ -16,6 +16,7 @@ from megatron.core.pipeline_parallel.fine_grained_activation_offload import (
 from megatron.core.pipeline_parallel.multimodule_communicator import MultiModulePipelineCommunicator
 from megatron.core.pipeline_parallel.p2p_communication import P2PCommunicator
 from megatron.core.pipeline_parallel.utils import (
+    PackedLossSequence,
     is_pp_first_stage,
     is_pp_last_stage,
     is_vp_first_stage,
@@ -343,7 +344,12 @@ def forward_step_calc_loss(
             outputs = loss_func(output_tensor)
             if len(outputs) == 3:
                 output_tensor, num_tokens, loss_reduced = outputs
-                if not config.calculate_per_token_loss:
+                if isinstance(output_tensor, PackedLossSequence):
+                    if config.calculate_per_token_loss:
+                        raise TypeError(
+                            "PackedLossSequence already contains per-source reduced losses"
+                        )
+                elif not config.calculate_per_token_loss:
                     # Protect against division by zero when all tokens are masked
                     #   in a microbatch.
                     output_tensor /= torch.clamp(num_tokens, min=1)
@@ -573,25 +579,35 @@ def backward_step(input_tensor, output_tensor, output_tensor_grad, config):
         if x is not None:
             x.retain_grad()
 
-    if not isinstance(output_tensor, list):
-        output_tensor = [output_tensor]
-    if not isinstance(output_tensor_grad, list):
-        output_tensor_grad = [output_tensor_grad]
+    if isinstance(output_tensor, PackedLossSequence):
+        if output_tensor_grad is not None:
+            raise TypeError("PackedLossSequence does not accept an external output gradient")
+        losses = list(output_tensor.losses)
+        for loss in losses:
+            if config.grad_scale_func is not None:
+                loss = config.grad_scale_func(loss)
+            if loss.requires_grad:
+                torch.autograd.backward(loss)
+    else:
+        if not isinstance(output_tensor, list):
+            output_tensor = [output_tensor]
+        if not isinstance(output_tensor_grad, list):
+            output_tensor_grad = [output_tensor_grad]
 
-    # Backward pass.
-    if output_tensor_grad[0] is None and config.grad_scale_func is not None:
-        output_tensor[0] = config.grad_scale_func(output_tensor[0])
+        # Backward pass.
+        if output_tensor_grad[0] is None and config.grad_scale_func is not None:
+            output_tensor[0] = config.grad_scale_func(output_tensor[0])
 
-    # In multi-modal models like VLM, some batches may not have images.
-    # When no image is present, the vision encoder (as a separate pipeline stage)
-    # will not participate in the computation.
-    # This results in a tensor that does not require gradients.
-    # In such cases, we intentionally skip the backward pass while preserving zero gradients.
-    if output_tensor[0].requires_grad:
-        if config.deallocate_pipeline_outputs:
-            custom_backward(output_tensor[0], output_tensor_grad[0])
-        else:
-            torch.autograd.backward(output_tensor[0], grad_tensors=output_tensor_grad[0])
+        # In multi-modal models like VLM, some batches may not have images.
+        # When no image is present, the vision encoder (as a separate pipeline stage)
+        # will not participate in the computation.
+        # This results in a tensor that does not require gradients.
+        # In such cases, we intentionally skip the backward pass while preserving zero gradients.
+        if output_tensor[0].requires_grad:
+            if config.deallocate_pipeline_outputs:
+                custom_backward(output_tensor[0], output_tensor_grad[0])
+            else:
+                torch.autograd.backward(output_tensor[0], grad_tensors=output_tensor_grad[0])
 
     # Collect the grad of the input_tensor.
     input_tensor_grad = [None]
@@ -831,33 +847,39 @@ def forward_backward_no_pipelining(
                     # and triggering PyTorch's "AccumulateGrad node's stream does
                     # not match" warning. See issue #4124.
                     del output_tensor
-        # Run computation for last microbatch out of context handler (want to
-        # synchronize gradients).
-        output_tensor, num_tokens = forward_step(
-            forward_step_func,
-            data_iterator,
-            model,
-            num_microbatches,
-            input_tensor,
-            forward_data_store,
-            config,
-            pg_collection.cp.size(),
-            collect_non_loss_data,
-            is_first_microbatch=check_first_val_step(
-                first_val_step, forward_only, num_microbatches == 1
-            ),
-            current_microbatch=num_microbatches - 1,
+        # ChunkPipe may end with a padding-only source slot. Run its explicit
+        # gradient synchronization callback after all slots have completed.
+        explicit_chunkpipe_sync = (
+            config.enable_chunkpipe and config.grad_sync_func is not None and not forward_only
         )
+        with no_sync_func() if explicit_chunkpipe_sync else contextlib.nullcontext():
+            output_tensor, num_tokens = forward_step(
+                forward_step_func,
+                data_iterator,
+                model,
+                num_microbatches,
+                input_tensor,
+                forward_data_store,
+                config,
+                pg_collection.cp.size(),
+                collect_non_loss_data,
+                is_first_microbatch=check_first_val_step(
+                    first_val_step, forward_only, num_microbatches == 1
+                ),
+                current_microbatch=num_microbatches - 1,
+            )
 
-        total_num_tokens += num_tokens
+            total_num_tokens += num_tokens
 
-        if not forward_only:
-            if config.gtp_weight_remat_size > 1:
-                from megatron.core.tensor_parallel.gtp_api import finalize_gtp_forward_counts
+            if not forward_only:
+                if config.gtp_weight_remat_size > 1:
+                    from megatron.core.tensor_parallel.gtp_api import finalize_gtp_forward_counts
 
-                finalize_gtp_forward_counts(model)
-            backward_step(input_tensor, output_tensor, output_tensor_grad, config)
-            del output_tensor
+                    finalize_gtp_forward_counts(model)
+                backward_step(input_tensor, output_tensor, output_tensor_grad, config)
+                del output_tensor
+        if explicit_chunkpipe_sync:
+            config.grad_sync_func(model.parameters())
 
     if config.finalize_model_grads_func is not None and not forward_only:
         # Finalize model grads (perform full grad all-reduce / reduce-scatter for
@@ -1047,6 +1069,21 @@ def forward_backward_pipelining_with_interleaving(
     # virtual_microbatch_id in [0, total_num_microbatches)
 
     config = get_model_config(model[0])
+    if getattr(config, "chunkpipe_streaming_p2p", False):
+        from megatron.core.pipeline_parallel.chunkpipe_schedule import (
+            forward_backward_streaming_chunkpipe,
+        )
+
+        if adjust_tensor_shapes_fn is not None:
+            raise ValueError("Streaming ChunkPipe does not support external shape adjustments.")
+        return forward_backward_streaming_chunkpipe(
+            forward_step_func=forward_step_func, data_iterator=data_iterator, model=model,
+            num_microbatches=num_microbatches, seq_length=seq_length, micro_batch_size=micro_batch_size,
+            p2p_communicator=p2p_communicator, pg_collection=pg_collection, forward_only=forward_only,
+            collect_non_loss_data=collect_non_loss_data, first_val_step=first_val_step,
+            force_all_reduce=force_all_reduce,
+        )
+
     if p2p_communicator is None and pg_collection is None:
         p2p_communicator = P2PCommunicator(
             pp_group=parallel_state.get_pipeline_model_parallel_group(), config=config
@@ -1184,6 +1221,9 @@ def forward_backward_pipelining_with_interleaving(
     tensor_shape[0] = tensor_shape[0] // cp_group.size()
     if config.sequence_parallel:
         tensor_shape[0] = tensor_shape[0] // tp_group.size()
+
+    if isinstance(p2p_communicator, P2PCommunicator):
+        p2p_communicator.set_padded_shape(tensor_shape)
 
     # Compute number of warmup and remaining microbatches.
     # seems only used for vpp
@@ -2136,12 +2176,12 @@ def get_tensor_shapes(
 ):
     """Determine tensor shapes for pipeline communication.
 
-    Returns [()] for variable_seq_lengths mode (shapes exchanged dynamically),
-    or computed shapes for fixed sequence length mode.
+    Returns [()] for dynamic shape exchange, or the local SBH capacity for
+    fixed and inline-length communication.
     """
     tensor_shapes = []
 
-    if config.variable_seq_lengths:
+    if config.variable_seq_lengths and not getattr(config, "reduce_variable_seq_shape_p2p_comm", False):
         # Shapes exchanged dynamically during P2P communication
         tensor_shapes.append(())
         return tensor_shapes
@@ -2204,6 +2244,21 @@ def forward_backward_pipelining_without_interleaving(
         ), "non-interleaved pipeline-parallel schedule does not support model chunking"
         data_iterator = data_iterator[0]
     config = get_model_config(model)
+    if getattr(config, "chunkpipe_streaming_p2p", False):
+        from megatron.core.pipeline_parallel.chunkpipe_schedule import (
+            forward_backward_streaming_chunkpipe,
+        )
+
+        if adjust_tensor_shapes_fn is not None:
+            raise ValueError("Streaming ChunkPipe does not support external shape adjustments.")
+        return forward_backward_streaming_chunkpipe(
+            forward_step_func=forward_step_func, data_iterator=data_iterator, model=model,
+            num_microbatches=num_microbatches, seq_length=seq_length, micro_batch_size=micro_batch_size,
+            p2p_communicator=p2p_communicator, pg_collection=pg_collection, forward_only=forward_only,
+            collect_non_loss_data=collect_non_loss_data, first_val_step=first_val_step,
+            force_all_reduce=force_all_reduce,
+        )
+
     if config.overlap_p2p_comm:
         raise ValueError(
             "Non-interleaved pipeline parallelism does not support overlapping p2p communication"
@@ -2344,6 +2399,11 @@ def forward_backward_pipelining_without_interleaving(
         tp_group=tp_group,
         cp_group=cp_group,
     )
+    if config.reduce_variable_seq_shape_p2p_comm:
+        if is_multimodule or adjust_tensor_shapes_fn is not None:
+            raise ValueError("Padded P2P requires a single unmodified SBH pipeline layout")
+    if isinstance(p2p_communicator, P2PCommunicator):
+        p2p_communicator.set_padded_shape(recv_tensor_shapes[0])
     if adjust_tensor_shapes_fn is not None:
         recv_tensor_shapes, send_tensor_shapes = adjust_tensor_shapes_fn(
             recv_tensor_shapes, send_tensor_shapes
