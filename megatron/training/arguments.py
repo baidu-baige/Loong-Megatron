@@ -3417,6 +3417,8 @@ def _add_mla_args(parser):
                        help="Dimension of the position embedding in the QK projection.")
     group.add_argument('--v-head-dim', type=int, default=128,
                        help="Dimension of the head in the V projection.")
+    group.add_argument('--padding-v-to-qk-dim', action='store_true',
+                       help="Zero-pad MLA values when their head dimension is smaller than QK.")
     group.add_argument('--rotary-scaling-factor', type=float, default=1.0,
                        help="Rotary scaling factor for the rotary embeddings.")
     group.add_argument('--original-max-position-embeddings', type=int, default=4096,

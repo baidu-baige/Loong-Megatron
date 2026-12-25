@@ -144,6 +144,11 @@ class QKNormConfigResolver:
                 linear_q_up_proj_cls = self._non_fused_or_default(
                     self.submodules.linear_q_up_proj, "linear_q_up_proj"
                 )
+        elif self.submodules.q_layernorm is IdentityOp:
+            # Without Q-LoRA, IdentityOp disables Q norm while None requests fusion.
+            linear_q_proj_cls = self._non_fused_or_default(
+                self.submodules.linear_q_proj, "linear_q_proj"
+            )
         else:
             linear_q_proj_cls = self._mla_fused_linear_or_default(
                 self.submodules.linear_q_proj, "linear_q_proj"

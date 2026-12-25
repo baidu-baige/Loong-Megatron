@@ -1127,10 +1127,30 @@ def num_floating_point_operations(
             linear_flops = 0
             num_standard_attention_layers = num_layers
 
-        if transformer_cfg.multi_latent_attention:
-            assert not group_query_attention
         expanded = 0
-        if transformer_cfg.experimental_attention_variant == "dsa":
+        if (
+            transformer_cfg.multi_latent_attention
+            and transformer_cfg.experimental_attention_variant != "dsv4_hybrid"
+        ):
+            assert not group_query_attention
+        if transformer_cfg.experimental_attention_variant == "dsv4_hybrid":
+            from megatron.core.models.hybrid.hybrid_layer_allocation import Symbols
+
+            ratios = transformer_cfg.csa_compress_ratios
+            valid_ratios = Symbols.DSV4_COMPRESS_RATIO_MAP.values()
+            if ratios is None or len(ratios) != num_layers or any(r not in valid_ratios for r in ratios):
+                raise ValueError(
+                    "DSv4 FLOPs require one supported compression ratio per decoder and MTP layer."
+                )
+            counts = {
+                symbol: ratios.count(ratio)
+                for symbol, ratio in Symbols.DSV4_COMPRESS_RATIO_MAP.items()
+            }
+            expanded = _dsv4_attention_flops(
+                transformer_cfg, counts, total_real_tokens_in_batch, seqlen_squared_sum_in_batch
+            )
+            num_standard_attention_layers = 0
+        elif transformer_cfg.experimental_attention_variant == "dsa":
             from megatron.core.transformer.experimental_attention_variant.dsa import DSAttention
 
             attention_type = DSAttention

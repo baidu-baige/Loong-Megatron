@@ -69,6 +69,7 @@ class RotaryEmbedding(nn.Module):
         cp_group (torch.distributed.ProcessGroup, optional): Process group for context parallel.
             Omitting it is deprecated: the global context-parallel group is used and a
             FutureWarning is emitted. It becomes required when the fallback is removed.
+        dtype (torch.dtype, optional): Dtype used to compute the inverse frequencies.
     """
 
     # Maximum number of ordinary cached entries shared across instances of this class.
@@ -86,6 +87,8 @@ class RotaryEmbedding(nn.Module):
         rope_scaling_factor: float = 8.0,
         use_cpu_initialization: bool = False,
         cp_group: Optional[torch.distributed.ProcessGroup] = None,
+        *,
+        dtype: torch.dtype = torch.float32,
     ) -> None:
         super().__init__()
 
@@ -97,7 +100,7 @@ class RotaryEmbedding(nn.Module):
         self.seq_len_interpolation_factor = seq_len_interpolation_factor
         device = 'cpu' if use_cpu_initialization else torch.cuda.current_device()
         self.inv_freq = 1.0 / (
-            rotary_base ** (torch.arange(0, dim, 2, dtype=torch.float32, device=device) / dim)
+            rotary_base ** (torch.arange(0, dim, 2, dtype=dtype, device=device) / dim)
         )
 
         if rope_scaling:

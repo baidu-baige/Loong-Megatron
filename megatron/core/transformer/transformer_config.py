@@ -1956,6 +1956,10 @@ class TransformerConfig(ModelParallelConfig):
             setattr(new_config, name, value)
         return new_config
 
+    def _validate_dsv4_tensor_parallelism(self) -> None:
+        """The native DSv4 hybrid attention implementation is not sharded."""
+        assert self.tensor_model_parallel_size == 1, "DSv4 Hybrid Attention only supports TP size 1."
+
     def _validate_cp_layouts(self) -> None:
         """Validate context-parallel layout settings."""
         if self.linear_cp_mode == "chunkwise" and self.linear_cp_layout != "contiguous":
@@ -2308,9 +2312,7 @@ class TransformerConfig(ModelParallelConfig):
             assert all(
                 ratio in [0, 4, 128] for ratio in self.csa_compress_ratios
             ), "csa_compress_ratios must be 0, 4, or 128"
-            assert (
-                self.tensor_model_parallel_size == 1
-            ), "DSv4 Hybrid Attention only supports TP size 1."
+            self._validate_dsv4_tensor_parallelism()
             if self.context_parallel_size > 1 and self.attention_cp_layout != "contiguous":
                 raise ValueError(
                     "DSv4 context parallelism requires attention_cp_layout='contiguous'."
@@ -5507,6 +5509,9 @@ class MLATransformerConfig(TransformerConfig):
 
     v_head_dim: int = 128
     """Dimension of the head in the V projection."""
+
+    padding_v_to_qk_dim: bool = False
+    """Zero-pad MLA values to the QK head dimension when V is narrower."""
 
     normalization: str = "RMSNorm"
     """Default normalization layer for MLA models is RMSNorm."""

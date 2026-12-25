@@ -132,6 +132,12 @@ def _apply_rotary_pos_emb_bshd(
 
     # ideally t_pass is empty so rotary pos embedding is applied to all tensor t
     t, t_pass = t[..., :rot_dim], t[..., rot_dim:]
+    input_dtype = t.dtype
+    compute_dtype = torch.promote_types(
+        torch.float32, torch.promote_types(t.dtype, freqs.dtype)
+    )
+    t = t.to(compute_dtype)
+    freqs = freqs.to(compute_dtype)
 
     if mla_rotary_interleaved:
         x1 = t[..., 0::2]
@@ -140,8 +146,8 @@ def _apply_rotary_pos_emb_bshd(
 
     # first part is cosine component
     # second part is sine component, need to change signs with _rotate_half method
-    cos_ = (torch.cos(freqs) * mscale).to(t.dtype)
-    sin_ = (torch.sin(freqs) * mscale).to(t.dtype)
+    cos_ = torch.cos(freqs) * mscale
+    sin_ = torch.sin(freqs) * mscale
     if inverse:
         sin_ = -sin_
 
@@ -154,7 +160,7 @@ def _apply_rotary_pos_emb_bshd(
         x1, x2 = torch.chunk(t, 2, dim=-1)
         t = torch.stack((x1, x2), dim=-1).flatten(start_dim=-2)
 
-    return torch.cat((t, t_pass), dim=-1)
+    return torch.cat((t.to(input_dtype), t_pass), dim=-1)
 
 
 def _get_thd_freqs_on_this_cp_rank(
