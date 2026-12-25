@@ -884,6 +884,7 @@ def topk_routing_with_score_function(
     qb_bin_bounds: Optional[torch.Tensor] = None,
     topk_indices: Optional[torch.Tensor] = None,
     allow_batch_invariant_sigmoid_topk: bool = True,
+    training: bool = False,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """Compute the routing probabilities and map for top-k selection with score function.
 
@@ -918,6 +919,7 @@ def topk_routing_with_score_function(
                                                 K3 Quantile Balancing histogram bounds.
         topk_indices (torch.Tensor, optional): Optional dense top-k index output buffer with shape
                                                [num_tokens, topk]. Only used by the fused TE path.
+        training (bool): Preserve training top-k order during activation recomputation.
         allow_batch_invariant_sigmoid_topk (bool): Allow the batch-invariant Triton sigmoid top-k
             optimization. Set False when routing must keep the reference implementation across
             passes. Defaults to True.
@@ -1055,12 +1057,13 @@ def topk_routing_with_score_function(
                 group_topk=group_topk,
             )
         else:
-            # Sorting top-k turned off during inference
+            # Checkpointed training runs its first forward without autograd.
+            # Keep top-k order identical when recomputing the softmax.
             return torch.topk(
                 scores,
                 k=topk,
                 dim=1,
-                sorted=torch.is_grad_enabled() or is_batch_invariant_mode_enabled(),
+                sorted=training or torch.is_grad_enabled() or is_batch_invariant_mode_enabled(),
             )
 
     def compute_topk(scores, topk, num_groups=None, group_topk=None):

@@ -675,9 +675,10 @@ class TransformerModelChunkSchedulePlan(AbstractSchedulePlan):
                 layer_plan.set_fsdp_reshard_hooks(reshard_fsdp_module, lambda _: None)
 
         # Split into segments; pre_process and post_process keep their graphs.
-        self._build_recompute_segments(model.config)
+        pg_collection = getattr(model, "pg_collection", None)
+        self._build_recompute_segments(model.config, getattr(pg_collection, "pp", None))
 
-    def _build_recompute_segments(self, config):
+    def _build_recompute_segments(self, config, pp_group=None):
         """Split this chunk's layers into full-recompute segments.
 
         Decoder segmentation mirrors megatron.core.recompute.checkpointed_forward, so
@@ -694,14 +695,19 @@ class TransformerModelChunkSchedulePlan(AbstractSchedulePlan):
             return
 
         method = config.recompute_method
-        num_layers = config.recompute_num_layers
+        num_layers = config.get_recompute_num_layers(pp_group)
         # TransformerConfig owns the user-facing validation; re-check here because
         # build_schedule_plan() is reachable directly and 'block' with num_layers=None
         # would slice [:None] and silently recompute every decoder layer.
         if method not in ("uniform", "block"):
             raise ValueError(f"Invalid activation recompute method: {method}.")
-        if not isinstance(num_layers, int) or isinstance(num_layers, bool) or num_layers < 1:
-            raise ValueError(f"recompute_num_layers must be a positive integer, got {num_layers}.")
+        minimum = (
+            0 if method == "block" and config.custom_pipeline_recompute_layers is not None else 1
+        )
+        if type(num_layers) is not int or num_layers < minimum:
+            raise ValueError(
+                f"recompute_num_layers must be an integer >= {minimum}, got {num_layers}."
+            )
 
         def add_segment(layers, start_index):
             self._recompute_segments.append(

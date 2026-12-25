@@ -8,7 +8,7 @@ import warnings
 import weakref
 from collections.abc import Callable, Iterable
 from contextlib import nullcontext
-from copy import deepcopy
+from copy import copy, deepcopy
 from dataclasses import dataclass
 from itertools import chain
 from math import ceil
@@ -362,6 +362,33 @@ class TEGroupedMLP(MegatronModule):
             name=(name + ".linear_fc2") if name is not None else None,
         )
 
+        if self.config.moe_enable_echo and self.config.fp8:
+            replica_config = copy(self.config)
+            replica_config.gradient_accumulation_fusion = False
+            slots = self.config.moe_num_echo_experts // self.ep_group.size()
+            # TE's virtual slots accept transient BF16 weights and disable its
+            # per-microbatch weight cache. The replicas are not model parameters.
+            self._echo_replica_linears = (
+                submodules.linear_fc1(
+                    0, self.input_size, ffn_hidden_size, num_virtual_experts=slots,
+                    config=replica_config, init_method=not_none(self.config.init_method),
+                    bias=self.config.add_bias_linear, skip_bias_add=False, is_expert=True,
+                    tp_comm_buffer_name='fc1',
+                    pg_collection=pg_collection, name=(name + ".linear_fc1") if name is not None else None,
+                ),
+                submodules.linear_fc2(
+                    0, not_none(self.config.moe_ffn_hidden_size), self.config.hidden_size,
+                    num_virtual_experts=slots, config=replica_config,
+                    init_method=not_none(self.config.output_layer_init_method),
+                    bias=self.config.add_bias_linear, skip_bias_add=True, is_expert=True,
+                    tp_comm_buffer_name='fc2',
+                    pg_collection=pg_collection, name=(name + ".linear_fc2") if name is not None else None,
+                ),
+            )
+            if not skip_routed_expert_padding(self.config):
+                self._echo_replica_padding = Fp8Padding(slots)
+                self._echo_replica_unpadding = Fp8Unpadding(slots)
+
         # Keep BF16 overrides on the TE ops path. _fused_forward applies the resolved
         # precision context, and TE selects either a joint fusion or its basic operations.
         self._with_fused_impl: bool = self.config.use_transformer_engine_op_fuser
@@ -513,6 +540,40 @@ class TEGroupedMLP(MegatronModule):
         # For non GTP, trigger the virtual expert reduce scatter on TE's 'wgrad_store'
         if not getattr(self.linear_fc2.weight0, "is_distributed_weight", False):
             self.linear_fc2.wgrad_store = _VirtualExpertFC2WgradStore(load_balancer)
+
+    def echo_replica_forward(self, inputs, counts, probs, weights, templates):
+        """Run temporary BF16 clone weights through the same TE FP8 expert computation."""
+        linears = self._echo_replica_linears
+        probs = probs.unsqueeze(-1)
+        unpadded_counts = counts
+        if hasattr(self, '_echo_replica_padding'):
+            inputs, counts = self._echo_replica_padding(inputs, unpadded_counts)
+            probs, _ = self._echo_replica_padding(probs, unpadded_counts)
+        # GroupedLinear inspects all slots, including inactive zero-row GEMMs.
+        # Bind only for this call. Autograd retains the tensors it actually used.
+        parameters = [(linear, "weight") for linear in linears]
+        if len(templates) > len(linears):
+            parameters.extend((linear, "bias") for linear in linears)
+        placeholders = [torch.zeros_like(template) for template in templates]
+        try:
+            for slot in range(len(counts)):
+                packed = weights.get(slot)
+                slot_weights = placeholders if packed is None else [
+                    value.view_as(template).to(template.dtype)
+                    for value, template in zip(
+                        packed.split([template.numel() for template in templates]), templates, strict=True
+                    )
+                ]
+                for (linear, parameter), tensor in zip(parameters, slot_weights, strict=True):
+                    object.__setattr__(linear, f"{parameter}{slot}", tensor)
+            output = self._unfused_forward(inputs, counts, probs, replica_linears=linears)
+        finally:
+            for slot in range(len(counts)):
+                for linear, parameter in parameters:
+                    object.__setattr__(linear, f"{parameter}{slot}", None)
+        if hasattr(self, '_echo_replica_unpadding'):
+            output = self._echo_replica_unpadding(output, unpadded_counts)
+        return output
 
     def _apply_packed_bias(
         self, intermediate_parallel, packed_bias, tokens_per_expert, permuted_probs
@@ -1084,6 +1145,8 @@ class TEGroupedMLP(MegatronModule):
         permuted_local_hidden_states: torch.Tensor,
         tokens_per_expert: torch.Tensor | list[int],
         permuted_probs: torch.Tensor,
+        *,
+        replica_linears=None,
     ) -> torch.Tensor:
         """Run FC1, activation, and FC2 without the TE operation fuser."""
         if self.config.moe_apply_probs_on_input:
@@ -1132,6 +1195,14 @@ class TEGroupedMLP(MegatronModule):
                         self.config.activation_func_clamp_value,
                         gate_clamp_scale=self.config.activation_func_tanh_clamp_scale,
                         linear_clamp_scale=self.config.activation_func_tanh_clamp_scale_linear,
+                        # The Triton weight gradient keeps the activation in FP32.
+                        # Match the BF16 activation used by the grouped MoE baseline.
+                        allow_triton=not (
+                            intermediate_parallel.dtype == torch.bfloat16
+                            and permuted_probs.dtype == torch.float32
+                            and self.config.activation_func_clamp_value is None
+                            and not self.config.activation_func_fp8_input_store
+                        ),
                     )
                 elif self.activation_func == quick_gelu and self.config.gated_linear_unit:
                     intermediate_parallel = weighted_bias_quick_geglu_impl(
@@ -1224,12 +1295,13 @@ class TEGroupedMLP(MegatronModule):
         group_mlp_manager = off_interface(
             group_includes_fc1, permuted_local_hidden_states, "fused_group_mlp"
         )
+        linear_fc1, linear_fc2 = replica_linears or (self.linear_fc1, self.linear_fc2)
         with group_mlp_manager as permuted_local_hidden_states:
             expert_fc1_manager = off_interface(
                 offload_expert_fc1, permuted_local_hidden_states, "expert_fc1"
             )
             with expert_fc1_manager as permuted_local_hidden_states:
-                fc1_output, bias_parallel = apply_module(self.linear_fc1)(
+                fc1_output, bias_parallel = apply_module(linear_fc1)(
                     permuted_local_hidden_states, tokens_per_expert
                 )
             fc1_output = expert_fc1_manager.group_offload(
@@ -1252,7 +1324,7 @@ class TEGroupedMLP(MegatronModule):
         # fc2 runs outside the group-MLP offload group's saved-tensor hooks: with moe_act
         # recompute its saved input is discarded (storage resized to 0) right after fc2, and an
         # offload group must not hold such a tensor. The commit still happens after fc2 (below).
-        output, output_bias = apply_module(self.linear_fc2)(bias_act_output, tokens_per_expert)
+        output, output_bias = apply_module(linear_fc2)(bias_act_output, tokens_per_expert)
         if setup_activation_checkpoint:
             self.activation_checkpoint.discard_output_and_register_recompute(output)
 
@@ -1328,7 +1400,7 @@ class TEGroupedMLP(MegatronModule):
         # explicit fallback. FP8/FP4 need their recipe-specific alignment. MCore currently also
         # applies its common aligned-segment contract to the GroupedTensor backend so quantized
         # grouped execution receives supported shapes
-        elif self.config.fp8 or self.config.fp4 or self._use_grouped_tensor:
+        elif self._needs_expert_padding:
             tokens_per_expert = tokens_per_expert.tolist()
             unpadded_tokens_per_expert = tokens_per_expert
             permuted_local_hidden_states, tokens_per_expert = self.quantization_padding(

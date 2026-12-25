@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
+from copy import copy
 from dataclasses import dataclass
 from typing import Optional, Protocol
 
 import torch
 
 from megatron.core import utils
+from megatron.core.activation_policy.recompute.checkpointing import is_checkpointing
 from megatron.core.extensions.transformer_engine import HAVE_TE
 from megatron.core.inference.moe import InferenceGroupedGemmBackend
 from megatron.core.inference.moe.flashinfer_mxfp8 import (
@@ -18,6 +20,9 @@ from megatron.core.inference.moe.flashinfer_mxfp8 import (
 from megatron.core.inference.moe.flashinfer_nvfp4 import require_flashinfer_routed_nvfp4
 from megatron.core.inference.utils import InferenceMode
 from megatron.core.packed_seq_params import PackedSeqParams
+from megatron.core.pipeline_parallel.fine_grained_activation_offload import (
+    FineGrainedActivationOffloadingInterface as off_interface,
+)
 from megatron.core.process_groups_config import ProcessGroupCollection, resolve_gtp_remat_group
 from megatron.core.transformer.module import MegatronModule
 from megatron.core.transformer.moe.megakernel import (
@@ -30,6 +35,7 @@ from megatron.core.transformer.moe.moe_layer_mixins import (
     TEPartialCaptureMoEMixin,
     maybe_skip_or_early_return_by_te_cuda_graph,
 )
+from megatron.core.transformer.moe.moe_logging import MoEMemoryMonitor
 from megatron.core.transformer.moe.moe_utils import get_default_pg_collection
 from megatron.core.transformer.moe.router import TopKRouter
 from megatron.core.transformer.moe.router_replay import RouterReplay
@@ -316,6 +322,10 @@ class MoELayer(TEPartialCaptureMoEMixin, BaseMoELayer):
 
         self.tp_group = pg_collection.tp
 
+        self._memory_monitor = (
+            MoEMemoryMonitor(config, pg_collection) if config.enable_moe_mem_monitor else None
+        )
+
         # Initialize router.
         self.router = self.submodules.router(
             config=self.config,
@@ -388,25 +398,38 @@ class MoELayer(TEPartialCaptureMoEMixin, BaseMoELayer):
         # Megakernel backends replace native dispatch, expert compute, and combine,
         # so only construct a token dispatcher for the native MoE path.
         if config.moe_megakernel_backend is None:
+            dispatcher_config = self.config
+            dispatcher_experts = self.num_local_experts
+            dispatcher_indices = self.local_expert_indices
+            if config.moe_enable_echo:
+                from megatron.core.transformer.moe.echo import echo_expert_slots
+
+                dispatcher_config = copy(self.config)
+                dispatcher_experts += sum(
+                    echo_expert_slots(config, self.num_local_experts, self.ep_group.size())
+                )
+                dispatcher_config.num_moe_experts = dispatcher_experts * self.ep_group.size()
+                start = self.ep_group.rank() * dispatcher_experts
+                dispatcher_indices = list(range(start, start + dispatcher_experts))
             if config.moe_token_dispatcher_type == "allgather":
                 self.token_dispatcher = MoEAllGatherTokenDispatcher(
-                    self.num_local_experts,
-                    self.local_expert_indices,
-                    config=self.config,
+                    dispatcher_experts,
+                    dispatcher_indices,
+                    config=dispatcher_config,
                     pg_collection=pg_collection,
                 )
             elif config.moe_token_dispatcher_type == "alltoall":
                 self.token_dispatcher = MoEAlltoAllTokenDispatcher(
-                    self.num_local_experts,
-                    self.local_expert_indices,
-                    config=self.config,
+                    dispatcher_experts,
+                    dispatcher_indices,
+                    config=dispatcher_config,
                     pg_collection=pg_collection,
                 )
             elif config.moe_token_dispatcher_type == "flex":
                 self.token_dispatcher = MoEFlexTokenDispatcher(
-                    self.num_local_experts,
-                    self.local_expert_indices,
-                    config=self.config,
+                    dispatcher_experts,
+                    dispatcher_indices,
+                    config=dispatcher_config,
                     pg_collection=pg_collection,
                 )
             else:
@@ -683,7 +706,12 @@ class MoELayer(TEPartialCaptureMoEMixin, BaseMoELayer):
         shared_expert_output = None
         if self.use_shared_expert and not self.shared_expert_overlap:
             # Compute the shared expert separately when not overlapped with communication.
-            if self.shared_experts_recompute:
+            replay_a2a_mlp = (
+                self.training
+                and self.config.recompute_granularity == "selective"
+                and "a2a_overlap_mlp" in self.config.recompute_modules
+            )
+            if self.shared_experts_recompute or replay_a2a_mlp:
                 shared_expert_output = precision_aware_checkpoint(
                     apply_module(self.shared_experts), self.config, self.tp_group, hidden_states
                 )
@@ -707,6 +735,10 @@ class MoELayer(TEPartialCaptureMoEMixin, BaseMoELayer):
         dispatched_input, tokens_per_expert, permuted_probs = (
             self.token_dispatcher.dispatch_postprocess(hidden_states, probs)
         )
+        if self._memory_monitor is not None and self.training and dispatched_input.is_cuda:
+            self._memory_monitor.record(
+                self.layer_number, self.is_mtp_layer, dispatched_input.device, tokens_per_expert
+            )
         if hasattr(self, "_inference_token_dispatcher") and InferenceMode.is_active():
             routing_map = self.token_dispatcher.routing_map
             expert_output, mlp_bias = apply_module(self.experts)(
@@ -722,9 +754,34 @@ class MoELayer(TEPartialCaptureMoEMixin, BaseMoELayer):
                 expert_kwargs["output_buffer"] = output_buffer
             if grad_input_buffer is not None:
                 expert_kwargs["grad_input_buffer"] = grad_input_buffer
-            expert_output, mlp_bias = apply_module(self.experts)(
-                dispatched_input, tokens_per_expert, permuted_probs, **expert_kwargs
+            recompute_experts = (
+                self.training
+                and self.config.recompute_granularity == "selective"
+                and (
+                    "routed_experts" in self.config.recompute_modules
+                    or "a2a_overlap_mlp" in self.config.recompute_modules
+                )
             )
+            if recompute_experts:
+                input_offload = off_interface(
+                    self.config.fine_grained_activation_offloading
+                    and "dispatched_input" in self.config.offload_modules,
+                    dispatched_input, "dispatched_input", only_input=True,
+                )
+                with input_offload as dispatched_input:
+                    expert_output, mlp_bias = precision_aware_checkpoint(
+                        apply_module(self.experts),
+                        self.config,
+                        self.tp_group,
+                        dispatched_input,
+                        tokens_per_expert,
+                        permuted_probs,
+                    )
+                expert_output = input_offload.group_offload(expert_output)
+            else:
+                expert_output, mlp_bias = apply_module(self.experts)(
+                    dispatched_input, tokens_per_expert, permuted_probs, **expert_kwargs
+                )
         assert mlp_bias is None, f"mlp_bias is not supported for {type(self.token_dispatcher)}"
         output = self.token_dispatcher.combine_preprocess(expert_output)
 
@@ -810,6 +867,82 @@ class MoELayer(TEPartialCaptureMoEMixin, BaseMoELayer):
                 "are enabled without also enabling sequence parallelism."
             )
         self.select_token_dispatcher()
+
+        if self.config.moe_enable_echo and self.token_dispatcher is getattr(
+            self, "_training_token_dispatcher", self.token_dispatcher
+        ):
+            from megatron.core.transformer.moe.echo import prepare_echo, record_echo, run_echo
+
+            probs, routes = self.route(
+                hidden_states, padding_mask, input_ids, packed_seq_params, replay_topk_idx
+            )
+            prepared = prepare_echo(self, routes)
+            shared_output = self.shared_experts_compute(hidden_states)
+            logged = is_checkpointing() and torch.is_grad_enabled()
+            recompute_experts = (
+                self.training and self.config.recompute_granularity == "selective"
+                and "routed_experts" in self.config.recompute_modules
+            )
+
+            def echo_dispatch(inputs, probs, routes):
+                nonlocal logged
+                if (
+                    self.config.moe_token_dispatcher_type == "flex"
+                    and self.config.moe_flex_dispatcher_backend == "deepep"
+                ):
+                    # DeepEP's bool metadata selects top-k from the scores. ECHO may
+                    # move all routes off a token, so pass explicit invalid indices.
+                    kept, indices = routes.to(torch.int).topk(self.config.moe_router_topk, dim=-1)
+                    routes = indices.masked_fill(kept == 0, -1)
+                local_tokens, probs = self.preprocess(
+                    inputs, probs, routes, padding_mask, packed_seq_params
+                )
+                dispatched = self.token_dispatcher.dispatch_postprocess(*self.dispatch(local_tokens, probs))
+                if not logged:
+                    record_echo(self, prepared, dispatched[1])
+                    logged = True
+                return dispatched
+
+            def resident_compute(dispatched, counts, probs):
+                if self._memory_monitor is not None and self.training and dispatched.is_cuda:
+                    self._memory_monitor.record(
+                        self.layer_number, self.is_mtp_layer, dispatched.device, counts
+                    )
+                if recompute_experts:
+                    input_offload = off_interface(
+                        self.config.fine_grained_activation_offloading
+                        and "dispatched_input" in self.config.offload_modules,
+                        dispatched, "dispatched_input", only_input=True,
+                    )
+                    with input_offload as dispatched:
+                        output, bias = precision_aware_checkpoint(
+                            apply_module(self.experts), self.config, self.tp_group,
+                            dispatched, counts, probs,
+                        )
+                    output = input_offload.group_offload(output)
+                else:
+                    output, bias = apply_module(self.experts)(dispatched, counts, probs)
+                assert bias is None
+                return output
+
+            def echo_combine(output):
+                return self.combine(self.token_dispatcher.combine_preprocess(output))
+
+            def echo_forward(inputs, scores):
+                return run_echo(
+                    self, scores, routes,
+                    lambda probs, maps: echo_dispatch(inputs, probs, maps),
+                    resident_compute, echo_combine, prepared=prepared,
+                    recompute_experts=recompute_experts,
+                )
+
+            if self.moe_layer_recompute and self.training:
+                output = precision_aware_checkpoint(
+                    echo_forward, self.config, self.tp_group, hidden_states, probs
+                )
+            else:
+                output = echo_forward(hidden_states, probs)
+            return self.postprocess(output, shared_output), None
 
         if self.config.moe_megakernel_backend is not None:
             if intermediate_tensors is not None:

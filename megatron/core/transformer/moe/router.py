@@ -488,6 +488,7 @@ class TopKRouter(Router):
                 fused=fused,
                 topk_indices=topk_indices,
                 dense_output=dense_output and not fused,
+                training=self.training,
                 qb_histogram=self.qb_histogram if accumulate_histogram else None,
                 qb_bin_bounds=self.qb_bin_bounds if accumulate_histogram else None,
                 # The histogram is only supplied while accumulating, so every pass must
@@ -598,7 +599,7 @@ class TopKRouter(Router):
         """Return the route-index dtype for Flex backends that consume dense top-k indices."""
         config = self.config
         # Megakernels adapt the boolean routing map independently of native dispatchers.
-        if config.moe_megakernel_backend is not None:
+        if config.moe_megakernel_backend is not None or config.moe_enable_echo:
             return None
         fused_dense_routing = (
             config.moe_token_dispatcher_type == "flex"
@@ -1217,6 +1218,7 @@ class TopKRouter(Router):
                 router_replay=self.router_replay,
                 topk_indices=topk_indices,
                 dense_output=dense_output and not fused,
+                training=self.training,
             )
             if self.config.moe_virtual_expert_load_balance and fused:
                 # TE returns compact IDs but full-width probabilities; normalize the pair.
@@ -1390,6 +1392,14 @@ class TopKRouter(Router):
             logits = apply_biased_logits(
                 logits, self.config.moe_router_force_biased, self.layer_number
             )
+
+        if self.config.moe_router_force_hotspot_ratio:
+            num_experts = logits.size(-1)
+            hotspot_logits = logits.reshape(-1, num_experts).clone()
+            count = int(hotspot_logits.size(0) * self.config.moe_router_force_hotspot_ratio)
+            experts_per_rank = num_experts // self.config.expert_model_parallel_size
+            hotspot_logits[:count, :experts_per_rank] += 1e4
+            logits = hotspot_logits.reshape_as(logits)
 
         probs, routing_map = self.routing(
             logits,
