@@ -93,8 +93,11 @@ try:
         reduce_scatter_along_first_dim,
     )
     from transformer_engine.pytorch.module.base import get_dummy_wgrad
-    from transformer_engine.pytorch.quantized_tensor import QuantizedTensor
-    from transformer_engine.pytorch.tensor import MXFP8TensorStorage, NVFP4TensorStorage
+    from transformer_engine.pytorch.tensor import (
+        MXFP8TensorStorage,
+        NVFP4TensorStorage,
+        QuantizedTensor,
+    )
     from transformer_engine.pytorch.tensor.mxfp8_tensor import MXFP8Quantizer
     from transformer_engine.pytorch.utils import (
         nvtx_range_pop,

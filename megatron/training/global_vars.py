@@ -402,7 +402,12 @@ def _set_wandb_writer(args):
         if cfg.logger.wandb_exp_name == '':
             raise ValueError("Please specify the wandb experiment name!")
 
-        import wandb
+        use_swanlab = os.environ.get('ENABLE_SWANLAB') == '1'
+        if use_swanlab:
+            import swanlab as wandb
+        else:
+            import wandb
+
         if cfg.logger.wandb_save_dir:
             save_dir = cfg.logger.wandb_save_dir
         else:
@@ -427,15 +432,15 @@ def _set_wandb_writer(args):
             _wandb_run_id(cfg.logger.wandb_exp_name) if cfg.logger.wandb_exp_name else None
         )
         wandb_kwargs = {
-            'dir': save_dir,
+            'log_dir' if use_swanlab else 'dir': save_dir,
             "id": run_id,
             'name': cfg.logger.wandb_exp_name,
             'project': cfg.logger.wandb_project,
             'config': wandb_config,
             "resume": "allow"}
         if cfg.logger.wandb_entity:
-            wandb_kwargs['entity'] = cfg.logger.wandb_entity
-        os.makedirs(wandb_kwargs['dir'], exist_ok=True)
+            wandb_kwargs['workspace' if use_swanlab else 'entity'] = cfg.logger.wandb_entity
+        os.makedirs(save_dir, exist_ok=True)
         wandb.init(**wandb_kwargs)
         _GLOBAL_WANDB_WRITER = wandb
 

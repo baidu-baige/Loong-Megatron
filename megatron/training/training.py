@@ -1477,6 +1477,7 @@ def pretrain(
 
     if cfg_container.model.transformer.fine_grained_activation_offloading:
         from megatron.core.pipeline_parallel.utils import set_ideal_affinity_for_current_gpu
+
         set_ideal_affinity_for_current_gpu()
 
 
@@ -1863,9 +1864,11 @@ def pretrain(
     if wandb_writer:
         # Add job name to the wandb config to make it easier to run more singleton dependency jobs.
         # A relaunch resumes the same wandb run, which may hold an earlier job name.
-        wandb_writer.config.update(
-            {'slurm_job_name': os.getenv("SLURM_JOB_NAME", "N/A")}, allow_val_change=True
-        )
+        job_config = {'slurm_job_name': os.getenv("SLURM_JOB_NAME", "N/A")}
+        if os.environ.get('ENABLE_SWANLAB') == '1':
+            wandb_writer.config.update(job_config)
+        else:
+            wandb_writer.config.update(job_config, allow_val_change=True)
 
     # OTel: megatron.startup deliberately stays open into train() -- its
     # preamble (weight-hash check, sniff test, cuda-graph setup) is init, not
@@ -5966,10 +5969,14 @@ def backfill_consumed_samples_from_iteration():
 
 def broadcast_data_flags(*, do_train, do_valid, do_test):
     """Broadcast rank 0's train/valid/test availability flags into the TrainState."""
+    cpu_preprocess = get_run_config().dist.preprocess_data_on_cpu
     flags = torch.tensor(
-        [int(do_train), int(do_valid), int(do_test)], dtype=torch.long, device='cuda'
+        [int(do_train), int(do_valid), int(do_test)],
+        dtype=torch.long,
+        device='cpu' if cpu_preprocess else 'cuda',
     )
-    torch.distributed.broadcast(flags, 0)
+    if not cpu_preprocess:
+        torch.distributed.broadcast(flags, 0)
 
     train_state = get_train_state()
     train_state.do_train = train_state.do_train or flags[0].item()

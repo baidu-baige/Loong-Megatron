@@ -196,6 +196,7 @@ class RerunStateMachine:
         # Note: current_iteration is 0-indexed internally; all messages to
         # stdout / stderr and the tracker file add 1 to display 1-indexed iterations.
         self.current_iteration: int = -1
+        self._training_step_offset: Optional[int] = None
         self.first_iteration_complete = False
         # The flags below are per-rank flags that get all-reduced across all ranks
         # request to rerun iteration  because validation failed (1st re-run).
@@ -298,6 +299,10 @@ class RerunStateMachine:
                 optimizer.step()
         """
 
+        if self._training_step_offset is None:
+            # The training loops seed current_iteration with completed steps.
+            # Standalone users instead advance from the default zero-based counter.
+            self._training_step_offset = int(self.current_iteration < 0)
         self.validation_counts = defaultdict(int)
 
         data_iterators: list[RerunDataIterator] = self._sanitize_data_iterators(data_iterator)
@@ -1183,6 +1188,10 @@ class RerunDataIterator:
         self.replaying: bool = False
         self.replay_pos: int = 0
 
+    def __iter__(self) -> "RerunDataIterator":
+        """Return this iterator without advancing its replay state."""
+        return self
+
     def __next__(self) -> Any:
         """__next__ method override adding replay capability."""
 
@@ -1410,6 +1419,13 @@ class RerunErrorInjector:
         self.error_injection_type = state_dict["error_injection_type"]
         self.should_inject_errors = self.error_injection_rate > 0
         self.injected_error_type = state_dict["injected_error_type"]
+
+
+def get_rerun_training_step() -> int:
+    """Return the 1-based step for training telemetry, or zero before standalone training."""
+    machine = get_rerun_state_machine()
+    offset = machine._training_step_offset
+    return machine.current_iteration + (1 if offset is None else offset)
 
 
 @copy_signature(RerunStateMachine.__init__, handle_first_src_param='skip')
