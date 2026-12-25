@@ -19,6 +19,7 @@ from megatron.core.pipeline_parallel.fine_grained_activation_offload import (
 from megatron.core.pipeline_parallel.utils import ScheduleNode, StageDispatchBwdGrad
 from megatron.core.transformer.moe.moe_layer import MoELayer
 from megatron.core.transformer.transformer_layer import TransformerLayer, make_viewless_tensor
+from megatron.core.transformer.utils import precision_aware_checkpoint
 from megatron.core.typed_torch import apply_module, copy_signature
 
 
@@ -96,8 +97,7 @@ def build_transformer_layer_callables(layer: TransformerLayer):
                 sequence_len_offset: Optional[Tensor] = None,
                 padding_mask: Optional[Tensor] = None,
             ):
-                hidden_states, _ = layer._forward_attention(
-                    hidden_states,
+                attention_args = dict(
                     attention_mask=attention_mask,
                     rotary_pos_emb=rotary_pos_emb,
                     rotary_pos_cos=rotary_pos_cos,
@@ -106,8 +106,61 @@ def build_transformer_layer_callables(layer: TransformerLayer):
                     sequence_len_offset=sequence_len_offset,
                     padding_mask=padding_mask,
                 )
+                if (
+                    layer.training
+                    and layer.config.recompute_granularity == "selective"
+                    and {"a2a_overlap_attn", "pre_mlp"} & set(layer.config.recompute_modules)
+                ):
+                    hidden_states, _ = layer._checkpoint_attention(hidden_states, **attention_args)
+                else:
+                    hidden_states, _ = layer._forward_attention(hidden_states, **attention_args)
                 if not isinstance(layer.mlp, MoELayer):
                     return hidden_states, None, None, None
+                if (
+                    layer.training
+                    and layer.config.recompute_granularity == "selective"
+                    and "a2a_overlap_post_attn" in layer.config.recompute_modules
+                ):
+                    def normalize(states):
+                        return apply_module(layer.pre_mlp_layernorm)(states)
+
+                    if layer._pre_mlp_layernorm_returns_residual:
+                        normalized, residual = precision_aware_checkpoint(
+                            normalize,
+                            layer.config,
+                            layer.tp_group,
+                            hidden_states,
+                        )
+                    else:
+                        normalized = precision_aware_checkpoint(
+                            normalize,
+                            layer.config,
+                            layer.tp_group,
+                            hidden_states,
+                        )
+                        residual = hidden_states
+
+                    shared_expert_output = layer.mlp.shared_experts_compute(normalized)
+
+                    def route(states, mask):
+                        return layer.mlp.route(states, mask, packed_seq_params=packed_seq_params)
+
+                    probs, routing_map = precision_aware_checkpoint(
+                        route,
+                        layer.config,
+                        layer.tp_group,
+                        normalized,
+                        padding_mask,
+                    )
+                    local_tokens, probs = layer.mlp.preprocess(
+                        normalized,
+                        probs,
+                        routing_map,
+                        padding_mask,
+                        packed_seq_params=packed_seq_params,
+                    )
+                    return residual, local_tokens, probs, shared_expert_output
+
                 mlp_norm_manager = off_interface(layer.offload_mlp_norm, hidden_states, "mlp_norm")
                 node.layer_state.mlp_norm_manager = mlp_norm_manager
                 if layer.recompute_pre_mlp_layernorm:
@@ -130,19 +183,25 @@ def build_transformer_layer_callables(layer: TransformerLayer):
                 if layer._pre_mlp_layernorm_returns_residual:
                     pre_mlp_layernorm_output, hidden_states = pre_mlp_layernorm_output
 
-                shared_expert_output = layer.mlp.shared_experts_compute(pre_mlp_layernorm_output)
-                # Same routing inputs as the eager MoELayer.forward path: the padding mask is
-                # consumed by the router (dropless HybridEP excludes padded tokens).
-                probs, routing_map = layer.mlp.route(
-                    pre_mlp_layernorm_output, padding_mask, packed_seq_params=packed_seq_params
+                norm_output_offload = off_interface(
+                    layer.training and layer.config.fine_grained_activation_offloading
+                    and "pre_mlp_layernorm_output" in layer.config.offload_modules,
+                    pre_mlp_layernorm_output, "pre_mlp_layernorm_output", only_input=True,
                 )
-                local_tokens, probs = layer.mlp.preprocess(
-                    pre_mlp_layernorm_output,
-                    probs,
-                    routing_map,
-                    padding_mask,
-                    packed_seq_params=packed_seq_params,
-                )
+                with norm_output_offload as pre_mlp_layernorm_output:
+                    shared_expert_output = layer.mlp.shared_experts_compute(pre_mlp_layernorm_output)
+                    # Same routing inputs as the eager MoELayer.forward path.
+                    probs, routing_map = layer.mlp.route(
+                        pre_mlp_layernorm_output, padding_mask, packed_seq_params=packed_seq_params
+                    )
+                    local_tokens, probs = layer.mlp.preprocess(
+                        pre_mlp_layernorm_output,
+                        probs,
+                        routing_map,
+                        padding_mask,
+                        packed_seq_params=packed_seq_params,
+                    )
+                local_tokens = norm_output_offload.group_offload(local_tokens)
                 return hidden_states, local_tokens, probs, shared_expert_output
 
         hidden_states, local_tokens, probs, shared_expert_output = forward_func(
@@ -212,7 +271,10 @@ def build_transformer_layer_callables(layer: TransformerLayer):
             tokens_per_expert = token_dispatcher._comm_manager.get_number_of_tokens_per_expert()
             node.layer_state.tokens_per_expert = tokens_per_expert
 
-        if layer.recompute_pre_mlp_layernorm:
+        if layer.recompute_pre_mlp_layernorm and not (
+            layer.config.recompute_granularity == "selective"
+            and "a2a_overlap_post_attn" in layer.config.recompute_modules
+        ):
             # discard the output of the pre-mlp layernorm and register the recompute
             # as a gradient hook of expert_output
             layer.pre_mlp_norm_checkpoint.discard_output_and_register_recompute(expert_output)

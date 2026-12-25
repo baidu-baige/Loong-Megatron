@@ -729,6 +729,9 @@ class TransformerConfig(ModelParallelConfig):
     the number of transformer layers to recompute within each pipeline stage.  Must be None for
     'selective' activation checkpointing."""
 
+    custom_pipeline_recompute_layers: Optional[list[int]] = None
+    """One full-recompute layer count per physical PP rank, applied to each local VPP chunk."""
+
     distribute_saved_activations: Optional[bool] = False
     """If True, distribute recomputed activations across the model parallel group."""
 
@@ -1991,6 +1994,14 @@ class TransformerConfig(ModelParallelConfig):
         if self.batch_invariant_peer_tp_size is None:
             return None
         return math.lcm(self.tensor_model_parallel_size, self.batch_invariant_peer_tp_size)
+
+    def get_recompute_num_layers(self, pp_group=None) -> Optional[int]:
+        """Resolve the recompute count for the block's owning PP group."""
+        if self.custom_pipeline_recompute_layers is None:
+            return self.recompute_num_layers
+        if pp_group is None and self.pipeline_model_parallel_size > 1:
+            raise ValueError("Per-stage recompute requires the owning pipeline process group.")
+        return self.custom_pipeline_recompute_layers[pp_group.rank() if pp_group is not None else 0]
 
     def __post_init__(self):
         """Python dataclass method that is used to modify attributes after initialization.
@@ -3280,6 +3291,22 @@ class TransformerConfig(ModelParallelConfig):
                 "CPU offloading does not work when activation recomputation is enabled"
             )
 
+        stage_recompute_counts = self.custom_pipeline_recompute_layers
+        if stage_recompute_counts is not None:
+            if self.recompute_granularity != "full":
+                raise ValueError("Per-stage recompute requires full activation recomputation.")
+            if len(stage_recompute_counts) != self.pipeline_model_parallel_size:
+                raise ValueError("Per-stage recompute requires one count per physical PP rank.")
+            minimum = 1 if self.recompute_method == "uniform" else 0
+            if any(type(count) is not int or count < minimum for count in stage_recompute_counts):
+                raise ValueError(f"Per-stage recompute counts must be integers >= {minimum}.")
+            if (
+                self.recompute_method == "uniform"
+                and self.mtp_num_layers
+                and any(count != 1 for count in stage_recompute_counts)
+            ):
+                raise ValueError("Uniform MTP recompute requires one layer per recompute unit.")
+
         if self.recompute_granularity is not None:
             if self.recompute_granularity not in ["full", "selective"]:
                 raise ValueError(
@@ -3298,7 +3325,11 @@ class TransformerConfig(ModelParallelConfig):
                     'recompute_method must be "block" or "uniform"'
                 )
 
-            if self.recompute_granularity != "selective" and self.recompute_num_layers is None:
+            if (
+                self.recompute_granularity != "selective"
+                and self.recompute_num_layers is None
+                and stage_recompute_counts is None
+            ):
                 raise ValueError(
                     f"When using recompute_granularity: {self.recompute_granularity} "
                     "recompute_num_layers must be between "
@@ -3332,11 +3363,17 @@ class TransformerConfig(ModelParallelConfig):
                 allowed_modules = {
                     "core_attn",
                     "moe_act",
+                    "mlp_act",
                     "layernorm",
                     "mla_up_proj",
                     "mlp",
                     "moe",
                     "shared_experts",
+                    "routed_experts",
+                    "pre_mlp",
+                    "a2a_overlap_attn",
+                    "a2a_overlap_mlp",
+                    "a2a_overlap_post_attn",
                     "gdn",
                     "gdn_norm_out",
                     "gdp_in_proj",
@@ -3353,6 +3390,36 @@ class TransformerConfig(ModelParallelConfig):
                     f"Invalid choices for recompute_modules: {invalid_modules}. "
                     f"Allowed modules are: {allowed_modules}"
                 )
+                modules = set(self.recompute_modules)
+                overlap_regions = {
+                    "a2a_overlap_attn",
+                    "a2a_overlap_post_attn",
+                    "a2a_overlap_mlp",
+                } & modules
+                if overlap_regions and not self.overlap_moe_expert_parallel_comm:
+                    raise ValueError("A2A recompute regions require expert-parallel overlap.")
+                if overlap_regions and self.cuda_graph_impl != "none":
+                    raise ValueError("A2A recompute regions require eager execution.")
+                offloaded = set(self.offload_modules or [])
+                if "a2a_overlap_post_attn" in modules and (
+                    self.moe_paged_stash
+                    or self.moe_ncclep_zero_copy
+                    or (self.fine_grained_activation_offloading and "mlp_norm" in offloaded)
+                ):
+                    raise ValueError("Post-attention replay cannot use stateful router input or MLP norm offload.")
+                if (
+                    {"pre_mlp", "a2a_overlap_attn"} & modules
+                    and self.fine_grained_activation_offloading
+                ):
+                    if {"qkv_linear", "core_attn", "attn_proj", "attn_norm"} & offloaded:
+                        raise ValueError("Attention replay cannot offload activations within it.")
+                if {"routed_experts", "a2a_overlap_mlp"} & modules:
+                    if self.moe_ncclep_zero_copy:
+                        raise ValueError("Routed expert replay requires non-zero-copy expert buffers.")
+                    if self.fine_grained_activation_offloading and (
+                        {"moe_act", "expert_fc1", "fused_group_mlp"} & offloaded
+                    ):
+                        raise ValueError("Routed expert replay cannot offload activations within it.")
 
             if "moe_act" in self.recompute_modules and not self.moe_grouped_gemm:
                 raise ValueError(
@@ -3614,12 +3681,28 @@ class TransformerConfig(ModelParallelConfig):
                 "qkv_linear",
                 "gdp_qkv",
                 "shortcut_post_norm",
+                "dispatched_input",
+                "pre_mlp_layernorm_output",
             }
             invalid_modules = set(self.offload_modules) - allowed_modules
             assert not invalid_modules, (
                 f'Invalid choices for offload_modules: {invalid_modules}. '
                 f'Allowed modules are: {allowed_modules}'
             )
+            replay_tensors = {"dispatched_input", "pre_mlp_layernorm_output"} & set(self.offload_modules)
+            if replay_tensors and not (
+                self.overlap_moe_expert_parallel_comm
+                and self.recompute_granularity == "selective"
+                and "a2a_overlap_mlp" in self.recompute_modules
+            ):
+                raise ValueError("MoE input tensor offload requires A2A MLP recompute.")
+            if replay_tensors and self.recompute_modules and "layernorm" in self.recompute_modules:
+                raise ValueError("MoE input tensor offload cannot reuse discarded layernorm outputs.")
+            if (
+                "pre_mlp_layernorm_output" in replay_tensors
+                and "a2a_overlap_post_attn" in self.recompute_modules
+            ):
+                raise ValueError("MLP norm output offload requires the ordinary post-attention path.")
             if "attn_proj" in self.offload_modules and "core_attn" not in self.offload_modules:
                 raise ValueError(
                     "attn_proj cannot be set to offload_modules alone without core_attn "
@@ -4825,6 +4908,7 @@ class TransformerConfig(ModelParallelConfig):
                 if self.mtp_num_layers and self.recompute_method == "uniform":
                     assert (
                         self.recompute_num_layers == 1
+                        or self.custom_pipeline_recompute_layers is not None
                     ), "recompute_num_layers must be 1 for MTP recompute"
                 # With dropout the forward RNG stream is interleaved across microbatches
                 # in the 1F1B schedule and cannot yet be faithfully replayed.

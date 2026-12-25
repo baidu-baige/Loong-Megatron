@@ -1495,7 +1495,10 @@ def pretrain(
     # and the other startup timestamps are all available -- see the block right
     # after those are extracted from _STARTUP_TIMESTAMPS.
 
-    if cfg_container.model.transformer.fine_grained_activation_offloading:
+    if (
+        cfg_container.model.transformer.fine_grained_activation_offloading
+        and not cfg_container.dist.bindpcie
+    ):
         from megatron.core.pipeline_parallel.utils import set_ideal_affinity_for_current_gpu
 
         set_ideal_affinity_for_current_gpu()

@@ -18,6 +18,9 @@ from megatron.core.inference.moe.flashinfer_mxfp8 import (
 from megatron.core.inference.moe.flashinfer_nvfp4 import require_flashinfer_routed_nvfp4
 from megatron.core.inference.utils import InferenceMode
 from megatron.core.packed_seq_params import PackedSeqParams
+from megatron.core.pipeline_parallel.fine_grained_activation_offload import (
+    FineGrainedActivationOffloadingInterface as off_interface,
+)
 from megatron.core.process_groups_config import ProcessGroupCollection, resolve_gtp_remat_group
 from megatron.core.transformer.module import MegatronModule
 from megatron.core.transformer.moe.megakernel import (
@@ -683,7 +686,12 @@ class MoELayer(TEPartialCaptureMoEMixin, BaseMoELayer):
         shared_expert_output = None
         if self.use_shared_expert and not self.shared_expert_overlap:
             # Compute the shared expert separately when not overlapped with communication.
-            if self.shared_experts_recompute:
+            replay_a2a_mlp = (
+                self.training
+                and self.config.recompute_granularity == "selective"
+                and "a2a_overlap_mlp" in self.config.recompute_modules
+            )
+            if self.shared_experts_recompute or replay_a2a_mlp:
                 shared_expert_output = precision_aware_checkpoint(
                     apply_module(self.shared_experts), self.config, self.tp_group, hidden_states
                 )
@@ -722,9 +730,34 @@ class MoELayer(TEPartialCaptureMoEMixin, BaseMoELayer):
                 expert_kwargs["output_buffer"] = output_buffer
             if grad_input_buffer is not None:
                 expert_kwargs["grad_input_buffer"] = grad_input_buffer
-            expert_output, mlp_bias = apply_module(self.experts)(
-                dispatched_input, tokens_per_expert, permuted_probs, **expert_kwargs
+            recompute_experts = (
+                self.training
+                and self.config.recompute_granularity == "selective"
+                and (
+                    "routed_experts" in self.config.recompute_modules
+                    or "a2a_overlap_mlp" in self.config.recompute_modules
+                )
             )
+            if recompute_experts:
+                input_offload = off_interface(
+                    self.config.fine_grained_activation_offloading
+                    and "dispatched_input" in self.config.offload_modules,
+                    dispatched_input, "dispatched_input", only_input=True,
+                )
+                with input_offload as dispatched_input:
+                    expert_output, mlp_bias = precision_aware_checkpoint(
+                        apply_module(self.experts),
+                        self.config,
+                        self.tp_group,
+                        dispatched_input,
+                        tokens_per_expert,
+                        permuted_probs,
+                    )
+                expert_output = input_offload.group_offload(expert_output)
+            else:
+                expert_output, mlp_bias = apply_module(self.experts)(
+                    dispatched_input, tokens_per_expert, permuted_probs, **expert_kwargs
+                )
         assert mlp_bias is None, f"mlp_bias is not supported for {type(self.token_dispatcher)}"
         output = self.token_dispatcher.combine_preprocess(expert_output)
 

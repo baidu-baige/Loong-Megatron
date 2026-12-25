@@ -1369,6 +1369,26 @@ class _BITPForward(enum.Enum):
     SHARD_GEMMS = enum.auto()  # Megatron's shard GEMMs and shard-order reduction
 
 
+def _accumulate_delayed_wgrad(module, backward_dw):
+    """Keep prior microbatches when TE writes a fresh weight.grad without DDP."""
+    if module.fuse_wgrad_accumulation or module.wgrad_accumulation_and_reduce_hooks:
+        return backward_dw()
+
+    # The unfused TE kernel assigns .grad instead of going through AccumulateGrad.
+    # DDP normally consumes it from a post-wgrad hook. A bare module has no hook.
+    previous = [
+        (param, param.grad)
+        for param in module.parameters(recurse=False)
+        if param.grad is not None and getattr(param, "skip_backward_post_hook", False)
+    ]
+    backward_dw()
+    with torch.no_grad():
+        for param, grad in previous:
+            if param.grad is not grad and param.grad is not None:
+                grad.add_(param.grad)
+                param.grad = grad
+
+
 class TELinear(te.pytorch.Linear):
     """Wrapper for the Transformer-Engine's `Linear` layer.
 
@@ -1783,7 +1803,7 @@ class TELinear(te.pytorch.Linear):
     def backward_dw(self):
         """Compute weight gradients during the backward pass if delay_wgrad_compute is enabled."""
         if self.config.delay_wgrad_compute:
-            super().backward_dw()
+            _accumulate_delayed_wgrad(self, super().backward_dw)
 
 
 class TELayerNormColumnParallelLinear(te.pytorch.LayerNormLinear):
@@ -2058,7 +2078,7 @@ class TELayerNormColumnParallelLinear(te.pytorch.LayerNormLinear):
     def backward_dw(self):
         """Compute weight gradients during the backward pass if delay_wgrad_compute is enabled."""
         if self.config.delay_wgrad_compute:
-            super().backward_dw()
+            _accumulate_delayed_wgrad(self, super().backward_dw)
 
 
 class TEColumnParallelLinear(TELinear):
@@ -3298,6 +3318,22 @@ if HAVE_TE and is_te_min_version("1.9.0.dev0"):
                 type(self)._normalize_grouped_parameter_keys, with_module=True
             )
 
+            if self.delay_wgrad_compute and not self.fuse_wgrad_accumulation:
+                # TE exposes the pending grouped GEMM output as an autograd
+                # gradient before backward_dw has filled it. Protect accumulated
+                # microbatches from that unfinished buffer outside MCore DDP.
+                self._pending_wgrad = {}
+
+                def save_accumulated_grad(param, grad):
+                    if not self.wgrad_accumulation_and_reduce_hooks and param.grad is not None:
+                        self._pending_wgrad[param] = param.grad
+                        param.grad = None
+                    return grad
+
+                for param in self.parameters(recurse=False):
+                    if param.requires_grad:
+                        param.register_hook(functools.partial(save_accumulated_grad, param))
+
             def merge_extra_states(
                 self,
                 state_dict,
@@ -3669,6 +3705,12 @@ if HAVE_TE and is_te_min_version("1.9.0.dev0"):
             """
             if self.delay_wgrad_compute:
                 super().backward_dw()
+                if not self.fuse_wgrad_accumulation and self._pending_wgrad:
+                    with torch.no_grad():
+                        for param, old in self._pending_wgrad.items():
+                            old.add_(param.grad)
+                            param.grad = old
+                    self._pending_wgrad.clear()
 
         def __repr__(self):
             gtp_remat = getattr(getattr(self, "weight0", None), "gtp_remat_size", None)

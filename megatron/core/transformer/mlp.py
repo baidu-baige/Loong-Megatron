@@ -207,6 +207,11 @@ class MLP(MegatronModule):
         super().__init__(config=config)
 
         self.config: TransformerConfig = config
+        self.recompute_activation = (
+            not is_expert
+            and config.recompute_granularity == "selective"
+            and "mlp_act" in config.recompute_modules
+        )
 
         self.input_size = input_size if input_size != None else self.config.hidden_size
 
@@ -274,6 +279,11 @@ class MLP(MegatronModule):
             name=(name + ".linear_fc2") if name is not None else None,
         )
 
+        if self.recompute_activation and (config.fp8 or config.fp4):
+            from megatron.core.extensions.transformer_engine import set_save_original_input
+
+            set_save_original_input(self.linear_fc2)
+
     def forward(
         self, hidden_states: torch.Tensor, per_token_scale: torch.Tensor | None = None, **kwargs
     ):
@@ -283,6 +293,34 @@ class MLP(MegatronModule):
         intermediate_parallel, bias_parallel = apply_module(self.linear_fc1)(hidden_states)
         nvtx_range_pop(suffix="linear_fc1")
 
+        activation_checkpoint = None
+        if self.recompute_activation and self.training:
+            from megatron.core import tensor_parallel
+
+            activation_checkpoint = tensor_parallel.CheckpointWithoutOutput()
+            intermediate_parallel = activation_checkpoint.checkpoint(
+                self._forward_activation, intermediate_parallel, bias_parallel, per_token_scale
+            )
+        else:
+            intermediate_parallel = self._forward_activation(
+                intermediate_parallel, bias_parallel, per_token_scale
+            )
+
+        nvtx_range_push(suffix="linear_fc2")
+        output, output_bias = apply_module(self.linear_fc2)(
+            cast(torch.Tensor, intermediate_parallel)
+        )
+        nvtx_range_pop(suffix="linear_fc2")
+        if activation_checkpoint is not None:
+            activation_checkpoint.discard_output_and_register_recompute(output)
+
+        if per_token_scale is not None and output_bias is not None:
+            output += output_bias.unsqueeze(0) * per_token_scale.unsqueeze(-1)
+            output_bias = None
+
+        return output, output_bias
+
+    def _forward_activation(self, intermediate_parallel, bias_parallel, per_token_scale):
         nvtx_range_push(suffix="activation")
         if self.config.use_te_activation_func:
             if bias_parallel is not None:
@@ -388,22 +426,7 @@ class MLP(MegatronModule):
                 intermediate_parallel = intermediate_parallel * per_token_scale.unsqueeze(-1)
                 intermediate_parallel = intermediate_parallel.to(original_dtype)
         nvtx_range_pop(suffix="activation")
-
-        # [s, b, h]
-        nvtx_range_push(suffix="linear_fc2")
-
-        output, output_bias = apply_module(self.linear_fc2)(
-            cast(torch.Tensor, intermediate_parallel)
-        )
-        nvtx_range_pop(suffix="linear_fc2")
-
-        if per_token_scale is not None and output_bias is not None:
-            # if this MLP is an expert, and bias is required, we add the bias to output directly
-            # without doing bda later.
-            output += output_bias.unsqueeze(0) * per_token_scale.unsqueeze(-1)
-            output_bias = None
-
-        return output, output_bias
+        return intermediate_parallel
 
     # pylint: disable=missing-function-docstring
     def sharded_state_dict(
