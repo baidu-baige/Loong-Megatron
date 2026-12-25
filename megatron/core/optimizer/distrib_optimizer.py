@@ -1057,7 +1057,9 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
                     shard = param_groups[idx]["params"][order]
                     local = param_ranges["gbuf_local"]
                     assert 0 <= local.start <= local.end <= bucket.numel_unpadded
-                    assert local.end - local.start == shard.numel()
+                    fp8_proxy = getattr(shard, "fp8_cpu_offload", None)
+                    shard_numel = shard.numel() if fp8_proxy is None else fp8_proxy.end - fp8_proxy.start
+                    assert local.end - local.start == shard_numel
                     slices[shard] = slice(offset + local.start, offset + local.end)
                 offset += bucket.numel_unpadded
         if set(slices) != {p for group in param_groups for p in group["params"]}:
