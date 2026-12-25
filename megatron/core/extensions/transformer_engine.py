@@ -399,6 +399,14 @@ class TEQuantizationParams:
             raise NotImplementedError(f"Unhandled configuration type {config_type}")
 
 
+def _selective_fp8_disabled(module, ub_name, is_expert, num_gemms=1):
+    if not getattr(module.config, "selective_fp8", False):
+        return False
+    from megatron.core.fp8_utils import use_fp8_for_linear
+
+    return not use_fp8_for_linear(module.config, type(module), ub_name, is_expert, num_gemms)
+
+
 def _get_fp8_model_init_for_quant_recipe(qrecipe: TEQuantizationRecipe):
     if qrecipe.inherit_model_init_context:
         # Preserve both the enclosing recipe and whether storage is enabled. In
@@ -1337,6 +1345,19 @@ class TENorm:
         if config.normalization == "RMSNorm":
             instance.weight.is_rmsnorm_weight = True
         instance.returns_residual = use_fused_residual
+
+        if config.use_fp32_dtype_for_param_pattern:
+            def restore_activation_dtype(module, inputs, output):
+                if not inputs or not getattr(module.weight, 'keep_in_fp32', False):
+                    return output
+                # TE normalizes at the weight dtype. Keep the residual stream's dtype.
+                if use_fused_residual:
+                    normalized, residual = output
+                    return normalized.to(inputs[0].dtype), residual
+                return output.to(inputs[0].dtype)
+
+            instance.register_forward_hook(restore_activation_dtype)
+
         return cast(LayerNormInterface, instance)
 
 
@@ -1545,6 +1566,9 @@ class TELinear(te.pytorch.Linear):
                     extra_kwargs[key] = False
 
         self.te_quant_params: Optional[TEQuantizationParams] = None
+        self._selective_fp8_disabled = _selective_fp8_disabled(
+            self, tp_comm_buffer_name, is_expert
+        )
         quant_config = get_quant_config_or_none(name, config.quant_recipe)
         self.finish_init(quant_config)
         init_quant_context = _get_fp8_model_init_for_quant_params(
@@ -1687,7 +1711,9 @@ class TELinear(te.pytorch.Linear):
 
     def finish_init(self, quantization_config: QuantizationConfig):
         """Post-init of quantization override"""
-        if quantization_config is None:
+        if self._selective_fp8_disabled:
+            self.te_quant_params = TEQuantizationParams(TEQuantizationRecipe(), None)
+        elif quantization_config is None:
             self.te_quant_params = None
         else:
             self.te_quant_params = TEQuantizationParams.parse_from_config(
@@ -1882,6 +1908,9 @@ class TELayerNormColumnParallelLinear(te.pytorch.LayerNormLinear):
         self.stride = stride
 
         self.te_quant_params: Optional[TEQuantizationParams] = None
+        self._selective_fp8_disabled = _selective_fp8_disabled(
+            self, tp_comm_buffer_name, is_expert
+        )
         quant_config = get_quant_config_or_none(name, config.quant_recipe)
         self.finish_init(quant_config)
         init_quant_context = _get_fp8_model_init_for_quant_params(
@@ -1959,7 +1988,9 @@ class TELayerNormColumnParallelLinear(te.pytorch.LayerNormLinear):
 
     def finish_init(self, quantization_config: QuantizationConfig):
         """Post-init of quantization override"""
-        if quantization_config is None:
+        if self._selective_fp8_disabled:
+            self.te_quant_params = TEQuantizationParams(TEQuantizationRecipe(), None)
+        elif quantization_config is None:
             self.te_quant_params = None
         else:
             self.te_quant_params = TEQuantizationParams.parse_from_config(
@@ -2996,10 +3027,15 @@ class TEDotProductAttention(te.pytorch.DotProductAttention):
                 #  need to change mask type for SWA inference decode stage.
                 attn_mask_type = AttnMaskType.causal_bottom_right
         if self.te_forward_mask_type:
-            if qkv_format == "thd" and is_te_min_version("1.7.0"):
-                # thd format uses flash attention with cuDNN kernel which requires is_padding=True,
-                # so the only acceptable mask types are `padding_causal` and `padding`. These do not
-                # necessarily indicate there are padded tokens in the sequence.
+            needs_padding = qkv_format == "thd" and is_te_min_version("1.7.0")
+            if not needs_padding and attn_mask_type in (AttnMaskType.causal, AttnMaskType.no_mask):
+                masks = attention_mask if isinstance(attention_mask, (tuple, list)) else (attention_mask,)
+                # TE padding masks have one query row. A square causal mask is not padding.
+                needs_padding = any(
+                    mask is not None and mask.ndim == 4 and mask.shape[1:3] == (1, 1) and mask.any()
+                    for mask in masks
+                )
+            if needs_padding:
                 if attn_mask_type == AttnMaskType.causal:
                     attn_mask_type = AttnMaskType.padding_causal
                 elif attn_mask_type == AttnMaskType.no_mask:
@@ -3012,7 +3048,8 @@ class TEDotProductAttention(te.pytorch.DotProductAttention):
             if bf16_backward is not None:
                 _fa_kwargs["bf16_backward"] = bf16_backward
 
-            core_attn_out = super().forward(query, key, value, attention_mask, **_fa_kwargs)
+            with fp8_autocast(enabled=False) if self.config.selective_fp8 else nullcontext():
+                core_attn_out = super().forward(query, key, value, attention_mask, **_fa_kwargs)
 
             if self.config.qk_clip or self.config.log_max_attention_logit:
                 # qk-clip is only supported in TE 2.9.0 and later
@@ -3043,7 +3080,8 @@ class TEDotProductAttention(te.pytorch.DotProductAttention):
                 _fa_kwargs["num_splits"] = num_splits
             if bf16_backward is not None:
                 _fa_kwargs["bf16_backward"] = bf16_backward
-            core_attn_out = super().forward(query, key, value, attention_mask, **_fa_kwargs)
+            with fp8_autocast(enabled=False) if self.config.selective_fp8 else nullcontext():
+                core_attn_out = super().forward(query, key, value, attention_mask, **_fa_kwargs)
 
         return core_attn_out
 
@@ -3216,6 +3254,9 @@ if HAVE_TE and is_te_min_version("1.9.0.dev0"):
                 )
 
             self.te_quant_params: Optional[TEQuantizationParams] = None
+            self._selective_fp8_disabled = _selective_fp8_disabled(
+                self, tp_comm_buffer_name, is_expert, num_gemms
+            )
             quant_config = get_quant_config_or_none(name, config.quant_recipe)
             self.finish_init(quant_config)
             init_quant_context = _get_fp8_model_init_for_quant_params(
@@ -3419,7 +3460,9 @@ if HAVE_TE and is_te_min_version("1.9.0.dev0"):
 
         def finish_init(self, quantization_config: QuantizationConfig):
             """Post-init of quantization override"""
-            if quantization_config is None:
+            if self._selective_fp8_disabled:
+                self.te_quant_params = TEQuantizationParams(TEQuantizationRecipe(), None)
+            elif quantization_config is None:
                 self.te_quant_params = None
             else:
                 self.te_quant_params = TEQuantizationParams.parse_from_config(
