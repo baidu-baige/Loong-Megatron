@@ -289,7 +289,7 @@ def record_echo(layer, prepared, tokens_per_expert):
     record = dict(
         step=step, iteration=iteration, layer=layer.layer_number, rank=global_rank, ep_rank=ep_rank,
         algorithm=config.moe_echo_algorithm, placements=plan, before=before, after=after,
-        received=received,
+        received=received, capacity_factor=config.moe_received_token_capacity,
         overlap=config.moe_echo_expert_dispatch_overlap,
         token_transport=(config.moe_flex_dispatcher_backend
                          if config.moe_token_dispatcher_type == "flex" else config.moe_token_dispatcher_type),

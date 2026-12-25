@@ -619,6 +619,9 @@ def reset_fused_a2a_buffers() -> None:
     _buffer = None
     _elastic_buffer = None
     reset_hybrid_ep_buffer()
+    from megatron.core.transformer.moe.echo_hybridep import reset_echo_hybridep_buffers
+
+    reset_echo_hybridep_buffers()
 
 
 class HybridEPDispatch(torch.autograd.Function):
@@ -727,8 +730,8 @@ class HybridEPDispatch(torch.autograd.Function):
         '''
         handle = ctx.handle
         combined_hidden, combined_probs = _hybrid_ep_buffer.combine_with_unpermute(
-            hidden=grad_x,
-            probs=grad_probs,
+            hidden=grad_x.contiguous(),
+            probs=grad_probs.contiguous() if grad_probs is not None else None,
             handle=handle,
             pad_multiple=ctx.pad_multiple,
             **({"fuse_unpermute_combine": ctx.fused} if ctx.fused else {}),
@@ -782,7 +785,7 @@ class HybridEPCombine(torch.autograd.Function):
         '''
         handle = ctx.handle
         dispatched_hidden, _, _, _, _ = _hybrid_ep_buffer.dispatch_with_permute(
-            hidden=grad_x,
+            hidden=grad_x.contiguous(),
             scaling_factor=None,
             handle=handle,
             pad_multiple=ctx.pad_multiple,

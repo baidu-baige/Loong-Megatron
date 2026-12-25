@@ -1208,7 +1208,9 @@ class _HybridEPManager(_DispatchManager):
 
         self.token_probs = probs
 
-        if self.moe_expert_rank_capacity_factor is not None:
+        if self.config.moe_received_token_capacity is not None:
+            self._check_receive_capacity(num_tokens)
+        elif self.moe_expert_rank_capacity_factor is not None:
             pad_multiple = get_align_size_for_quantization(self.config)
             # Static upper bound on permuted tokens passed to HybridEP (dropless EP rank
             # budget). Tokens above this budget are dropped inside HybridEP; dispatch then
@@ -1238,6 +1240,30 @@ class _HybridEPManager(_DispatchManager):
             self.tokens_per_expert = torch.full(
                 (self.num_local_experts,), self.capacity * self.group.size(), dtype=torch.long
             )
+
+    def _check_receive_capacity(self, num_tokens: int) -> None:
+        # This limit is strict. Reject the entire group before dispatch instead of
+        # dropping rows in HybridEP and discovering the overflow during combine.
+        if self.routing_map is not None:
+            counts = self.routing_map.sum(dim=0)
+        else:
+            ids = self.topk_idx.flatten().long()
+            counts = ids.new_zeros(self.num_experts)
+            counts.scatter_add_(0, ids.clamp_min(0), (ids >= 0).long())
+
+        incoming = counts.new_empty(self.num_local_experts)
+        torch.distributed.reduce_scatter_tensor(incoming, counts, group=self.group)
+        alignment = get_align_size_for_quantization(self.config)
+        if alignment > 1:
+            incoming += (-incoming) % alignment
+        budget = int(
+            self.config.moe_received_token_capacity * num_tokens * self.config.moe_router_topk
+        )
+        self.over_budget.copy_((incoming.sum() > budget).reshape(1))
+        overflow = self.over_budget.int()
+        torch.distributed.all_reduce(overflow, op=torch.distributed.ReduceOp.MAX, group=self.group)
+        if overflow.item():
+            raise ValueError("HybridEP receive capacity exceeded in the expert group.")
 
     def dispatch(
         self,

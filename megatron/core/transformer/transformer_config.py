@@ -1134,6 +1134,9 @@ class TransformerConfig(ModelParallelConfig):
     moe_echo_expert_dispatch_overlap: bool = False
     """Overlap ECHO expert weight exchange with resident expert computation."""
 
+    moe_received_token_capacity: Optional[float] = None
+    """HybridEP receive budget as a multiple of local tokens times router top-k."""
+
     moe_echo_log_steps: Optional[str] = None
     """Comma-separated zero-based training iterations for ECHO placement logs."""
 
@@ -3382,6 +3385,16 @@ class TransformerConfig(ModelParallelConfig):
                 raise ValueError(
                     "moe_expert_capacity_factor must be set to use moe_pad_expert_input_to_capacity"
                 )
+
+        if self.moe_received_token_capacity is not None:
+            if (
+                self.moe_token_dispatcher_type != "flex"
+                or self.moe_flex_dispatcher_backend != "hybridep"
+                or self.moe_received_token_capacity <= 0
+            ):
+                raise ValueError("The receive capacity factor must be positive and requires Flex HybridEP.")
+            if self.moe_expert_rank_capacity_factor is not None or self.moe_pad_expert_input_to_capacity:
+                raise ValueError("Select one of HybridEP receive capacity, rank capacity, and expert drop/pad.")
 
         if self.moe_expert_rank_capacity_factor is not None:
             if self.moe_flex_dispatcher_backend not in ("hybridep", "ncclep"):
