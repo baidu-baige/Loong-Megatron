@@ -22,6 +22,7 @@ from megatron.core.tensor_parallel import (
     get_expert_parallel_rng_tracker_name,
 )
 from megatron.core.tensor_parallel.mappings import reduce_from_tensor_model_parallel_region
+from megatron.core.transformer.chunkpipe import get_decoder_chunk
 from megatron.core.transformer.custom_layers.batch_invariant_kernels import (
     is_batch_invariant_mode_enabled,
 )
@@ -378,6 +379,29 @@ class MoEAuxLossAutoScaler(torch.autograd.Function):
             MoEAuxLossAutoScaler.main_loss_backward_scale.copy_(scale)
 
 
+def _sum_expert_rows(values, token_ids, num_tokens):
+    """Reduce rows in expert order, preserving empty segments for dropped tokens."""
+    indices, order = token_ids.sort(stable=True)
+    boundaries = torch.arange(num_tokens + 1, device=indices.device, dtype=indices.dtype)
+    offsets = torch.searchsorted(indices, boundaries)
+    return torch.segment_reduce(values.index_select(0, order), "sum", offsets=offsets)
+
+
+class _ChunkTokenGather(torch.autograd.Function):
+    """Avoid unordered atomic additions in the backward of a top-k token gather."""
+
+    @staticmethod
+    def forward(ctx, tokens, token_ids):
+        ctx.save_for_backward(token_ids)
+        ctx.num_tokens = tokens.shape[0]
+        return tokens.index_select(0, token_ids)
+
+    @staticmethod
+    def backward(ctx, grad):
+        (token_ids,) = ctx.saved_tensors
+        return _sum_expert_rows(grad, token_ids, ctx.num_tokens), None
+
+
 def permute(
     tokens: torch.Tensor,
     routing_map: torch.Tensor,
@@ -520,7 +544,10 @@ def permute(
             )
 
     # use the mapping to permute the tokens
-    permuted_input = tokens.index_select(0, sorted_indices)
+    if get_decoder_chunk() is not None:
+        permuted_input = _ChunkTokenGather.apply(tokens, sorted_indices)
+    else:
+        permuted_input = tokens.index_select(0, sorted_indices)
 
     return (
         permuted_input,
@@ -639,6 +666,11 @@ def unpermute(
         # additional GPU memory usage. Use --moe-permute-fusion flag to avoid this extra memory
         # allocation.
         permuted_tokens = permuted_tokens * permuted_probs.unsqueeze(-1)
+
+    if get_decoder_chunk() is not None:
+        # Atomic adds can change a later layer's routing on chunk replay. Reduce
+        # in expert order, including empty segments for tokens dropped by capacity.
+        return _sum_expert_rows(permuted_tokens, sorted_indices, restore_shape[0]).to(input_dtype)
 
     # Create an output tensor filled with zeros
     output_tokens = torch.zeros(

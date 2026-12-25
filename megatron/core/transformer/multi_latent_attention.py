@@ -43,6 +43,7 @@ from megatron.core.tensor_parallel.mappings import (
     scatter_to_sequence_parallel_region,
 )
 from megatron.core.transformer.attention import Attention, LinearProjBuilder
+from megatron.core.transformer.chunkpipe import get_decoder_chunk
 from megatron.core.transformer.enums import AttnMaskType
 from megatron.core.transformer.mla_qk_norm_config import QKNormConfigResolver
 from megatron.core.transformer.spec_utils import ModuleSpec, build_module
@@ -788,7 +789,28 @@ class MultiLatentAttention(Attention):
         needs_output_trim = False
         orig_v_dim = None
         padded_v_dim = None
-        if self.checkpoint_core_attention and self.training:
+        decoder_chunk = get_decoder_chunk()
+        if decoder_chunk is not None:
+            with core_attn_manager as query:
+                shared_rotary_dim = self.config.qk_pos_emb_head_dim
+                if getattr(self.core_attention, "requires_dsa_inputs", False):
+                    key, value = decoder_chunk.extend_kv(
+                        self,
+                        key,
+                        value,
+                        shared_rotary_dim=shared_rotary_dim,
+                        accumulate_gradients_fp32=True,
+                    )
+                    core_attn_out = self.core_attention(
+                        query, key, value, attention_mask, **core_attention_extra_kwargs
+                    )
+                else:
+                    core_attn_out = decoder_chunk.attend(
+                        self, query, key, value, attention_mask, shared_rotary_dim=shared_rotary_dim
+                    )
+            # Later chunks still read this prefix. Do not release its K/V storage.
+            core_attn_out = core_attn_manager.group_offload(core_attn_out)
+        elif self.checkpoint_core_attention and self.training:
             assert not self._use_fused_q_uproj, (
                 "use_fused_mla_q_uproj is incompatible with checkpoint_core_attention: "
                 "bf16_backward is not threaded through the checkpointed attention path. "
@@ -1160,6 +1182,10 @@ class MLASelfAttention(MultiLatentAttention):
             inference_context, None, hidden_states, self.config, packed_seq_params
         )
 
+        decoder_chunk = get_decoder_chunk()
+        if decoder_chunk is not None:
+            rotary_seq_len = decoder_chunk.rotary_length or decoder_chunk.end
+
         # rotary_pos_emb:[s, b, 1, 64]
         mscale = 1.0
         rotary_pos_cos = None
@@ -1528,6 +1554,8 @@ class MLASelfAttention(MultiLatentAttention):
                     sequence_start = inference_context.sequence_len_offset
                     sequence_end = sequence_start + q_len
                     rotary_pos_emb = rotary_pos_emb[sequence_start:sequence_end]
+                elif decoder_chunk is not None:
+                    rotary_pos_emb = decoder_chunk.rotary_rows(rotary_pos_emb)
                 elif packed_seq_params is None or runtime_cp_group.size() == 1:
                     # Shorten rotary_pos_emb to the sequence length when inference_params
                     # is not provided. This makes sure we can run forward directly with

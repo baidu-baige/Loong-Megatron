@@ -32,6 +32,7 @@ from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.quantization.utils import get_quant_config_or_none
 from megatron.core.tensor_observation import observe_tensor
 from megatron.core.tensor_parallel import gather_from_sequence_parallel_region
+from megatron.core.transformer.chunkpipe import forward_chunked_decoder
 from megatron.core.transformer.enums import InferenceCudaGraphScope, ModelType
 from megatron.core.transformer.module import GraphableMegatronModule
 from megatron.core.transformer.moe.paged_stash import paged_stash_init_chunk_handler
@@ -133,6 +134,8 @@ class GPTModel(LanguageModule, GraphableMegatronModule):
             The value must be a float larger than 1.0. Defaults to None.
         pg_collection (ProcessGroupCollection): Model communication process groups
     """
+
+    supports_streaming_chunkpipe = True
 
     def __init__(
         self,
@@ -453,7 +456,53 @@ class GPTModel(LanguageModule, GraphableMegatronModule):
                     f"padding_mask shape {padding_mask.shape} does not match "
                     f"input_ids shape {input_ids.shape}"
                 )
-            decoder_input = self.embedding(input_ids=input_ids, position_ids=position_ids)
+            packed_cu = (
+                getattr(packed_seq_params, "cu_seqlens_q", None)
+                if packed_seq_params is not None
+                else None
+            )
+            packed_padded = (
+                getattr(packed_seq_params, "cu_seqlens_q_padded", None)
+                if packed_seq_params is not None
+                else None
+            )
+            if (
+                self.config.enable_chunkpipe
+                and self.training
+                and torch.is_grad_enabled()
+                and not self.config.sequence_parallel
+                and packed_cu is not None
+                and (packed_padded is None or torch.equal(packed_cu, packed_padded))
+                and packed_cu.numel() > 2
+                and input_ids.ndim == 2
+                and position_ids is not None
+                and position_ids.shape == input_ids.shape
+                and packed_cu[0] == 0
+                and packed_cu[-1] == input_ids.shape[1]
+            ):
+                offsets = packed_cu.tolist()
+                embedding_context = getattr(
+                    self, "_chunkpipe_embedding_gradient_context", None
+                )
+                embedding_sources = []
+                for source_index, (start, stop) in enumerate(
+                    zip(offsets, offsets[1:])
+                ):
+                    if embedding_context is not None:
+                        embedding_context.source_stage = (source_index, "main")
+                    embedding_sources.append(
+                        self.embedding(
+                            input_ids=input_ids[:, start:stop],
+                            position_ids=position_ids[:, start:stop],
+                        )
+                    )
+                decoder_input = torch.cat(embedding_sources, dim=0)
+                if embedding_context is not None:
+                    embedding_context.source_stage = None
+            else:
+                decoder_input = self.embedding(
+                    input_ids=input_ids, position_ids=position_ids
+                )
             if self.config.sequence_parallel and not self.embedding.scatter_to_sequence_parallel:
                 # The embedding skips SP scatter for models whose outer wrapper scatters instead
                 # (e.g. VLM LMs); scatter here so a standalone LM forward isn't double-gathered.
@@ -692,6 +741,7 @@ class GPTModel(LanguageModule, GraphableMegatronModule):
         inference_params: Optional[BaseInferenceContext] = None,
         loss_mask: Optional[Tensor] = None,
         mtp_input_mask: Optional[Tensor] = None,
+        mtp_source_loss_weight: Optional[Tensor] = None,
         padding_mask: Optional[Tensor] = None,
         output_processor: Optional[Callable[..., Any]] = None,
         output_processor_context: Optional[Any] = None,
@@ -705,6 +755,7 @@ class GPTModel(LanguageModule, GraphableMegatronModule):
         Args:
             runtime_gather_output (bool): Gather output at runtime. Default None means
                 `parallel_output` arg in the constructor will be used.
+            mtp_source_loss_weight (Tensor, optional): Per-source token weights for MTP.
             padding_mask (Tensor, optional): Padding mask for MoE routing.
                 Shape [bsz, seq_length]. True = padding (exclude), False = valid (include).
                 Only used for MoE layers to exclude padding tokens from routing computations.
@@ -720,6 +771,40 @@ class GPTModel(LanguageModule, GraphableMegatronModule):
             self.preprocess_for_paged_stash()
 
         inference_context = deprecate_inference_params(inference_context, inference_params)
+
+        packed_cu = getattr(packed_seq_params, "cu_seqlens_q", None)
+        packed_padded = getattr(packed_seq_params, "cu_seqlens_q_padded", None)
+        embedding_gradient_context = None
+        original_embedding_forward = None
+        if (
+            self.config.enable_chunkpipe
+            and self.training
+            and torch.is_grad_enabled()
+            and self.pre_process
+            and decoder_input is None
+            and labels is not None
+            and not self.share_embeddings_and_output_weights
+            and packed_cu is not None
+            and packed_cu.numel() > 2
+            and (packed_padded is None or torch.equal(packed_cu, packed_padded))
+        ):
+            from megatron.core.transformer.chunkpipe import (
+                _ChunkPipeEmbeddingGradientContext,
+            )
+
+            embedding_gradient_context = _ChunkPipeEmbeddingGradientContext(
+                self.embedding
+            )
+            original_embedding_forward = self.embedding.forward
+
+            def embedding_forward_with_source_gradients(*args, **kwargs):
+                output = original_embedding_forward(*args, **kwargs)
+                if embedding_gradient_context.recomputing:
+                    return output
+                return embedding_gradient_context.wrap(args, kwargs, output)
+
+            self.embedding.forward = embedding_forward_with_source_gradients
+            self._chunkpipe_embedding_gradient_context = embedding_gradient_context
 
         preproc_output = self._preprocess(
             input_ids=input_ids,
@@ -747,8 +832,15 @@ class GPTModel(LanguageModule, GraphableMegatronModule):
             if self.config.freeze_base_model_for_mtp and self.training
             else nullcontext()
         )
+        decoder = self.decoder
+        if self.config.enable_chunkpipe:
+            if (
+                extra_block_kwargs or self.position_embedding_type == "mrope"
+            ):
+                raise ValueError("ChunkPipe requires a GPT decoder with standard inputs.")
+            decoder = functools.partial(forward_chunked_decoder, self.decoder, self.config)
         with backbone_context:
-            hidden_states = self.decoder(
+            hidden_states = decoder(
                 hidden_states=decoder_input,
                 attention_mask=attention_mask,
                 inference_context=inference_context,
@@ -762,7 +854,7 @@ class GPTModel(LanguageModule, GraphableMegatronModule):
                 **(extra_block_kwargs or {}),
             )
 
-        return self._postprocess(
+        result = self._postprocess(
             hidden_states=hidden_states,
             input_ids=input_ids,
             position_ids=position_ids,
@@ -773,6 +865,7 @@ class GPTModel(LanguageModule, GraphableMegatronModule):
             mtp_in_postprocess=self.mtp_process,
             loss_mask=loss_mask,
             mtp_input_mask=mtp_input_mask,
+            mtp_source_loss_weight=mtp_source_loss_weight,
             decoder_input=decoder_input,
             attention_mask=attention_mask,
             padding_mask=padding_mask,
@@ -785,6 +878,11 @@ class GPTModel(LanguageModule, GraphableMegatronModule):
             output_processor=output_processor,
             output_processor_context=output_processor_context,
         )
+        if embedding_gradient_context is not None:
+            self.embedding.forward = original_embedding_forward
+            embedding_gradient_context.seal()
+            del self._chunkpipe_embedding_gradient_context
+        return result
 
     def _postprocess(
         self,
@@ -809,12 +907,109 @@ class GPTModel(LanguageModule, GraphableMegatronModule):
         inference_context=None,
         output_processor=None,
         output_processor_context=None,
+        *,
+        mtp_source_loss_weight=None,
     ):
         """Postprocesses decoder hidden states to generate logits or compute loss.
 
         Applies Multi-Token Prediction if enabled, generates output logits through
         the output layer, and computes language model loss when labels are provided.
         """
+        packed_cu = (
+            getattr(packed_seq_params, "cu_seqlens_q", None)
+            if packed_seq_params is not None
+            else None
+        )
+        packed_padded = (
+            getattr(packed_seq_params, "cu_seqlens_q_padded", None)
+            if packed_seq_params is not None
+            else None
+        )
+        if (
+            self.config.enable_chunkpipe
+            and self.config.experimental_attention_variant != "dsa"
+            and labels is not None
+            and not InferenceMode.is_active()
+            and attention_mask is None
+            and output_processor is None
+            and packed_cu is not None
+            and (packed_padded is None or torch.equal(packed_cu, packed_padded))
+            and packed_cu.numel() > 2
+            and int(packed_cu[0]) == 0
+            and int(packed_cu[-1]) == hidden_states.shape[0]
+        ):
+            offsets = packed_cu.tolist()
+
+            def split_batch(value):
+                if value is None:
+                    return None
+                if value.ndim >= 2 and value.shape[1] == hidden_states.shape[0]:
+                    return value[:, start:stop]
+                if value.shape[0] == hidden_states.shape[0]:
+                    return value[start:stop]
+                return value
+
+            def split_sequence(value):
+                if value is None or value.shape[0] != hidden_states.shape[0]:
+                    return value
+                return value[start:stop]
+
+            def split_rotary(value):
+                if value is None:
+                    return None
+                if isinstance(value, tuple):
+                    return tuple(split_rotary(item) for item in value)
+                if not torch.is_tensor(value):
+                    return value
+                source_length = stop - start
+                if value.shape[0] == hidden_states.shape[0]:
+                    return value[start:stop]
+                if value.shape[0] >= source_length:
+                    # Packed THD preprocessing stores one RoPE table beginning at
+                    # position zero; each source restarts at that table.
+                    return value[:source_length]
+                return value
+
+            outputs = []
+            embedding_context = getattr(
+                self, "_chunkpipe_embedding_gradient_context", None
+            )
+            for source_index, (start, stop) in enumerate(
+                zip(offsets, offsets[1:])
+            ):
+                if embedding_context is not None:
+                    embedding_context.source_stage = (source_index, "post")
+                outputs.append(
+                    self._postprocess(
+                        hidden_states=hidden_states[start:stop],
+                        input_ids=split_batch(input_ids),
+                        position_ids=split_batch(position_ids),
+                        labels=split_batch(labels),
+                        rotary_pos_emb=split_rotary(rotary_pos_emb),
+                        rotary_pos_cos=split_rotary(rotary_pos_cos),
+                        rotary_pos_sin=split_rotary(rotary_pos_sin),
+                        mtp_in_postprocess=mtp_in_postprocess,
+                        loss_mask=split_batch(loss_mask),
+                        mtp_input_mask=split_batch(mtp_input_mask),
+                        decoder_input=split_sequence(decoder_input),
+                        attention_mask=None,
+                        padding_mask=split_batch(padding_mask),
+                        inference_params=None,
+                        packed_seq_params=None,
+                        sequence_len_offset=sequence_len_offset,
+                        runtime_gather_output=runtime_gather_output,
+                        extra_block_kwargs=extra_block_kwargs,
+                        inference_context=inference_context,
+                        output_processor=output_processor,
+                        output_processor_context=output_processor_context,
+                        mtp_source_loss_weight=split_batch(mtp_source_loss_weight),
+                    )
+                )
+            if embedding_context is not None:
+                embedding_context.source_stage = None
+            if all(torch.is_tensor(output) for output in outputs):
+                return torch.cat(outputs, dim=1)
+
         in_inference_mode = InferenceMode.is_active()
         if in_inference_mode:
             assert runtime_gather_output, "Inference must always gather TP logits"
@@ -884,6 +1079,7 @@ class GPTModel(LanguageModule, GraphableMegatronModule):
                     scale_logits_fn=self._scale_logits if self.config.use_mup else None,
                     input_ids=input_ids,
                     mtp_input_mask=mtp_input_mask,
+                    source_loss_weight=mtp_source_loss_weight,
                     metric_avg_group=(
                         getattr(self.pg_collection, 'dp_cp_gtp_remat', None)
                         or self.pg_collection.dp_cp
@@ -933,6 +1129,16 @@ class GPTModel(LanguageModule, GraphableMegatronModule):
                 # then back to [S’, B, H] for the output layer.
                 reshaped = hidden_states.squeeze(1).unsqueeze(0)
                 hidden_states = inference_context.last_token_logits(reshaped).unsqueeze(1)
+
+        if (
+            labels is not None
+            and not in_inference_mode
+            and self.config.cross_entropy_loss_fusion
+            and self.config.cross_entropy_fusion_impl == "linear"
+        ):
+            return self.compute_output_layer_and_language_model_loss(
+                hidden_states, labels, self.output_layer, output_weight, scale_logits=self._scale_logits
+            )
 
         # Inference consumes logits in fp32: emit them so when the head can, upcast otherwise.
         emit_fp32 = in_inference_mode and self.lm_head_can_emit_fp32

@@ -6,6 +6,7 @@ from typing import Optional, Tuple, Union
 
 import torch
 from torch import Tensor
+from torch.utils.checkpoint import checkpoint
 
 from megatron.core.dist_checkpointing.mapping import ShardedStateDict
 from megatron.core.inference.utils import lm_head_can_emit
@@ -23,6 +24,8 @@ from megatron.core.process_groups_config import (
     ProcessGroupCollection,
     warn_global_process_group_fallback,
 )
+from megatron.core.tensor_parallel.layers import ColumnParallelLinear, _wgrad_gemm
+from megatron.core.tensor_parallel.mappings import gather_from_sequence_parallel_region
 from megatron.core.transformer.cuda_graphs import CudaGraphManager
 from megatron.core.transformer.module import MegatronModule
 from megatron.core.transformer.multi_token_prediction import tie_word_embeddings_state_dict
@@ -63,6 +66,32 @@ def _validate_supplied_collection(owner: str, pg_collection: ProcessGroupCollect
                     f"{owner} requires a participating {pg_name} group when "
                     "torch.distributed is initialized, including for singleton dimensions."
                 )
+
+
+class _LinearCrossEntropyWeightGradient(torch.autograd.Function):
+    """Collect each chunk's weight gradient before rounding to the parameter dtype."""
+
+    @staticmethod
+    def forward(ctx, logits, hidden, weight_fp32, sp_group):
+        ctx.save_for_backward(hidden)
+        ctx.sp_group = sp_group
+        return logits
+
+    @staticmethod
+    def backward(ctx, grad_logits):
+        (hidden,) = ctx.saved_tensors
+        if ctx.sp_group is not None:
+            hidden = gather_from_sequence_parallel_region(hidden, group=ctx.sp_group)
+        inputs = hidden.flatten(0, 1)
+        grad_output = grad_logits.to(inputs.dtype).flatten(0, 1)
+        from megatron.core.extensions.transformer_engine import te_general_gemm
+
+        if inputs.is_cuda and te_general_gemm is not None:
+            grad_weight = inputs.new_empty((grad_output.shape[-1], inputs.shape[-1]), dtype=torch.float32)
+            _wgrad_gemm(grad_weight, grad_output, inputs)
+        else:
+            grad_weight = grad_output.float().t().matmul(inputs.float())
+        return grad_logits, None, grad_weight, None
 
 
 class LanguageModule(MegatronModule):
@@ -209,6 +238,91 @@ class LanguageModule(MegatronModule):
         if return_argmax:
             return loss, argmax
         return loss
+
+    def compute_output_layer_and_language_model_loss(
+        self,
+        hidden_states,
+        labels,
+        output_layer,
+        output_weight=None,
+        *,
+        runtime_gather_output=None,
+        scale_logits=None,
+    ):
+        """Project token chunks and compute vocab-parallel CE with bounded logits storage."""
+        linear_loss = (
+            self.config.cross_entropy_loss_fusion
+            and self.config.cross_entropy_fusion_impl == "linear"
+        )
+
+        projection_weight = output_weight
+        weight_fp32 = None
+        if linear_loss and torch.is_grad_enabled():
+            weight = output_layer.weight if output_weight is None else output_weight
+            if weight.requires_grad and weight.dtype in (torch.float16, torch.bfloat16):
+                if not isinstance(output_layer, ColumnParallelLinear):
+                    raise ValueError("Linear cross entropy requires an unquantized output layer.")
+                if output_layer.gradient_accumulation_fusion:
+                    if getattr(getattr(weight, "main_grad", None), "dtype", None) != torch.float32:
+                        raise ValueError(
+                            "Linear cross entropy with fused weight gradients requires FP32 main_grad."
+                        )
+                else:
+                    if output_layer.gtp_remat_size > 1 or output_layer.bias is not None:
+                        raise ValueError("Linear cross entropy requires a bias-free, unsharded head.")
+                    # One cast joins all FP32 chunk gradients before the parameter hook.
+                    weight_fp32 = weight.float()
+                    projection_weight = weight.detach()
+
+        def project_and_loss(hidden, targets, pad_rows=0):
+            # A short BF16 tail changes the SM80 projection's dX reduction.
+            inputs = torch.nn.functional.pad(hidden, (0, 0, 0, 0, 0, pad_rows)) if pad_rows else hidden
+            logits, _ = output_layer(
+                inputs,
+                weight=projection_weight,
+                runtime_gather_output=False if linear_loss else runtime_gather_output,
+            )
+            if pad_rows:
+                # Sequence parallelism gathers one padded slice from each rank.
+                logits = logits.unflatten(0, (sp_size, -1))[:, : hidden.size(0)].flatten(0, 1)
+            if weight_fp32 is not None:
+                sp_group = self.tp_group if output_layer.sequence_parallel else None
+                logits = _LinearCrossEntropyWeightGradient.apply(
+                    logits, hidden.detach(), weight_fp32, sp_group
+                )
+            if scale_logits is not None:
+                logits = scale_logits(logits)
+            return self.compute_language_model_loss(targets, logits)
+
+        if not linear_loss:
+            return project_and_loss(hidden_states, labels)
+
+        if self.config.defer_embedding_wgrad_compute:
+            raise ValueError("Linear cross entropy does not support deferred output weight gradients.")
+        if self.config.cuda_graph_impl != "none":
+            raise ValueError("Linear cross entropy requires eager execution.")
+
+        # Sequence-parallel projection gathers equal local slices from each rank.
+        # Chunk labels in the same layout, then restore the natural sequence order.
+        sp_size = get_pg_size(self.tp_group) if output_layer.sequence_parallel else 1
+        local_seq, batch = hidden_states.shape[:2]
+        labels_by_rank = labels.reshape(batch, sp_size, local_seq)
+        # On SM80, a 512-token BF16 projection can select a different GEMM
+        # reduction than the full head. Bound the tile before rounding logits.
+        token_limit = 256 if hidden_states.dtype == torch.bfloat16 else 512
+        rows_per_chunk = max(1, token_limit // (sp_size * batch))
+        losses = []
+        for start in range(0, local_seq, rows_per_chunk):
+            end = min(start + rows_per_chunk, local_seq)
+            targets = labels_by_rank[:, :, start:end].reshape(batch, -1)
+            inputs = hidden_states[start:end]
+            pad_rows = rows_per_chunk - inputs.size(0) if start and inputs.dtype == torch.bfloat16 else 0
+            if torch.is_grad_enabled():
+                loss = checkpoint(project_and_loss, inputs, targets, pad_rows, use_reentrant=False)
+            else:
+                loss = project_and_loss(inputs, targets, pad_rows)
+            losses.append(loss.reshape(batch, sp_size, end - start))
+        return torch.cat(losses, dim=-1).reshape_as(labels)
 
     def setup_embeddings_and_output_layer(self) -> None:
         """Sets up embedding layer in first stage and output layer in last stage.

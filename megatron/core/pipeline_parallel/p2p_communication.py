@@ -1,6 +1,7 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
 
+from functools import partial
 from typing import List, Optional, Tuple, Union
 
 import torch
@@ -13,6 +14,7 @@ except ImportError:
 
 from megatron.core.model_parallel_config import ModelParallelConfig
 from megatron.core.pipeline_parallel.utils import is_pp_first_stage, is_pp_last_stage
+from megatron.core.transformer.chunkpipe import get_chunk_sizes
 from megatron.core.utils import nvtx_decorator
 
 # Types
@@ -29,35 +31,18 @@ def _batched_p2p_ops(
     prev_pipeline_rank: int,
     next_pipeline_rank: int,
 ):
-    ops = []
     # With PP2, prev and next are the same peer. NCCL matches messages by
-    # order, so both peers must enqueue forward traffic before backward
-    # traffic to keep activations and gradients in their respective buffers.
-    if tensor_send_next is not None:
-        send_next_op = torch.distributed.P2POp(
-            torch.distributed.isend, tensor_send_next, next_pipeline_rank, group
-        )
-        ops.append(send_next_op)
-    if tensor_recv_prev is not None:
-        recv_prev_op = torch.distributed.P2POp(
-            torch.distributed.irecv, tensor_recv_prev, prev_pipeline_rank, group
-        )
-        ops.append(recv_prev_op)
-    if tensor_send_prev is not None:
-        send_prev_op = torch.distributed.P2POp(
-            torch.distributed.isend, tensor_send_prev, prev_pipeline_rank, group
-        )
-        ops.append(send_prev_op)
-    if tensor_recv_next is not None:
-        recv_next_op = torch.distributed.P2POp(
-            torch.distributed.irecv, tensor_recv_next, next_pipeline_rank, group
-        )
-        ops.append(recv_next_op)
-    if len(ops) > 0:
-        reqs = torch.distributed.batch_isend_irecv(ops)
-    else:
-        reqs = []
-    return reqs
+    # order, so post all forward slices before the backward slices.
+    ops = []
+    for fn, buffers, peer in (
+        (dist.isend, tensor_send_next, next_pipeline_rank),
+        (dist.irecv, tensor_recv_prev, prev_pipeline_rank),
+        (dist.isend, tensor_send_prev, prev_pipeline_rank),
+        (dist.irecv, tensor_recv_next, next_pipeline_rank),
+    ):
+        for tensor in _p2p_tensors(buffers):
+            ops.append(dist.P2POp(fn, tensor, peer, group))
+    return dist.batch_isend_irecv(ops) if ops else []
 
 
 def _p2p_ops(
@@ -84,56 +69,139 @@ def _p2p_ops(
     else:
         even_recv_odd_send_group = group
 
-    if group.rank() % 2 == 0:
-        if tensor_send_next is not None:
-            send_next_req = torch.distributed.isend(
-                tensor=tensor_send_next, dst=next_pipeline_rank, group=even_send_odd_recv_group
-            )
-            reqs["send_next"] = send_next_req
-
-        if tensor_recv_prev is not None:
-            recv_prev_req = torch.distributed.irecv(
-                tensor=tensor_recv_prev, src=prev_pipeline_rank, group=even_recv_odd_send_group
-            )
-            reqs["recv_prev"] = recv_prev_req
-
-        if tensor_send_prev is not None:
-            send_prev_req = torch.distributed.isend(
-                tensor=tensor_send_prev, dst=prev_pipeline_rank, group=even_send_odd_recv_group
-            )
-            reqs["send_prev"] = send_prev_req
-
-        if tensor_recv_next is not None:
-            recv_next_req = torch.distributed.irecv(
-                tensor=tensor_recv_next, src=next_pipeline_rank, group=even_recv_odd_send_group
-            )
-            reqs["recv_next"] = recv_next_req
-
-    else:
-        if tensor_recv_prev is not None:
-            recv_prev_req = torch.distributed.irecv(
-                tensor=tensor_recv_prev, src=prev_pipeline_rank, group=even_send_odd_recv_group
-            )
-            reqs["recv_prev"] = recv_prev_req
-
-        if tensor_send_next is not None:
-            send_next_req = torch.distributed.isend(
-                tensor=tensor_send_next, dst=next_pipeline_rank, group=even_recv_odd_send_group
-            )
-            reqs["send_next"] = send_next_req
-
-        if tensor_recv_next is not None:
-            recv_next_req = torch.distributed.irecv(
-                tensor=tensor_recv_next, src=next_pipeline_rank, group=even_send_odd_recv_group
-            )
-            reqs["recv_next"] = recv_next_req
-
-        if tensor_send_prev is not None:
-            send_prev_req = torch.distributed.isend(
-                tensor=tensor_send_prev, dst=prev_pipeline_rank, group=even_recv_odd_send_group
-            )
-            reqs["send_prev"] = send_prev_req
+    # Both forward and backward sends from a rank must use the same communicator.
+    even = group.rank() % 2 == 0
+    send_group, recv_group = even_send_odd_recv_group, even_recv_odd_send_group
+    if not even:
+        send_group, recv_group = recv_group, send_group
+    forward = (
+        ("send_next", tensor_send_next, dist.isend, next_pipeline_rank, send_group),
+        ("recv_prev", tensor_recv_prev, dist.irecv, prev_pipeline_rank, recv_group),
+    )
+    backward = (
+        ("send_prev", tensor_send_prev, dist.isend, prev_pipeline_rank, send_group),
+        ("recv_next", tensor_recv_next, dist.irecv, next_pipeline_rank, recv_group),
+    )
+    ordered = forward + backward if even else forward[::-1] + backward[::-1]
+    for name, buffers, fn, peer, comm_group in ordered:
+        pending = [fn(tensor, peer, group=comm_group) for tensor in _p2p_tensors(buffers)]
+        if isinstance(buffers, list):
+            reqs[name] = pending
+        elif pending:
+            reqs[name] = pending[0]
     return reqs
+
+
+def _p2p_tensors(buffers):
+    if buffers is None:
+        return ()
+    return buffers if isinstance(buffers, list) else (buffers,)
+
+
+class _ChunkPipeP2PWork:
+    def __init__(self):
+        self.pending = []
+        self.copies = []
+        self.buffers = []
+
+    def wait(self):
+        for request in self.pending:
+            request.wait()
+        with torch.no_grad():
+            for output, padded in self.copies:
+                output.copy_(padded[: output.shape[0]])
+        self.pending.clear()
+        self.copies.clear()
+        self.buffers.clear()
+
+
+def _chunkpipe_p2p_ops(p2p_func, config, **kwargs):
+    """Submit separately sized messages in the communicator's existing traffic order."""
+    tensors = {
+        key: kwargs.pop(key)
+        for key in ("tensor_send_next", "tensor_recv_prev", "tensor_send_prev", "tensor_recv_next")
+    }
+    chunks = {}
+    padded = config.chunkpipe_variable_p2p == "padded"
+    for key, tensor in tensors.items():
+        if tensor is None:
+            chunks[key] = ()
+            continue
+        cp_size = config.context_parallel_size
+        sp_size = config.tensor_model_parallel_size if config.sequence_parallel else 1
+        sizes = get_chunk_sizes(
+            tensor.shape[0] * cp_size * sp_size, config.chunksize, config.chunk_sizes,
+            sequence_parallel_size=sp_size, cp_size=cp_size,
+        )
+        sizes = tuple(size // cp_size // sp_size for size in sizes)
+        width = max(sizes)
+        pieces = []
+        for piece in tensor.detach().split(sizes):
+            wire = piece
+            if padded and piece.shape[0] < width:
+                wire = piece.new_empty((width, *piece.shape[1:]))
+                if key.startswith("tensor_send"):
+                    with torch.no_grad():
+                        wire[: piece.shape[0]].copy_(piece)
+                        wire[piece.shape[0] :].zero_()
+            pieces.append((piece, wire))
+        chunks[key] = pieces
+
+    wire_tensors = {key: [wire for _, wire in pairs] or None for key, pairs in chunks.items()}
+    requests = p2p_func(**wire_tensors, **kwargs)
+    if isinstance(requests, list):
+        work = _ChunkPipeP2PWork()
+        work.pending.extend(requests)
+        for key, pairs in chunks.items():
+            work.buffers.extend(wire for _, wire in pairs)
+            if key.startswith("tensor_recv"):
+                work.copies.extend((piece, wire) for piece, wire in pairs if piece is not wire)
+        return [work] if requests else []
+
+    works = {}
+    for direction, pending in requests.items():
+        work = _ChunkPipeP2PWork()
+        work.pending.extend(pending)
+        pairs = chunks["tensor_" + direction]
+        work.buffers.extend(wire for _, wire in pairs)
+        if direction.startswith("recv"):
+            work.copies.extend((piece, wire) for piece, wire in pairs if piece is not wire)
+        works[direction] = work
+    return works
+
+
+
+def _pack_padded_tensor(tensor, shape):
+    """Keep metadata outside the activation, even for a full-length microbatch."""
+    if tensor is None:
+        return None
+    if tensor.shape[1:] != shape[1:] or tensor.size(0) > shape[0]:
+        raise ValueError(f"Cannot send {tensor.shape} with pipeline SBH capacity {shape}")
+    wire = tensor.new_zeros((shape[0] + 1, *shape[1:]))
+    wire[: tensor.size(0)].copy_(tensor.detach())
+    wire[-1].view(torch.uint8).flatten()[:4].view(torch.int32).fill_(tensor.size(0))
+    return wire
+
+
+@torch.no_grad()
+def _unpack_padded_tensor(tensor):
+    length = tensor[-1].view(torch.uint8).flatten()[:4].view(torch.int32).item()
+    if not 0 <= length < tensor.size(0):
+        raise RuntimeError(f"Invalid pipeline sequence length {length}")
+    # Overlap schedules retain the original receive leaf before waiting on work.
+    tensor.set_(tensor.untyped_storage(), 0, (length, *tensor.shape[1:]))
+
+
+class _PaddedReceive:
+    def __init__(self, request, tensor):
+        self.request = request
+        self.tensor = tensor
+
+    def wait(self):
+        self.request.wait()
+        if self.tensor is not None:
+            _unpack_padded_tensor(self.tensor)
+            self.tensor = None
 
 
 def is_single_shape(x) -> bool:
@@ -156,6 +224,7 @@ class P2PCommunicator:
         # Basic attrs
         self.pp_group = pp_group
         self.config = config
+        self.padded_shape = None
 
         world_size = self.pp_group.size()
         curr_rank_in_pg = self.pp_group.rank()
@@ -170,6 +239,19 @@ class P2PCommunicator:
             if config.virtual_pipeline_model_parallel_size is not None
             else None
         )
+
+    def set_padded_shape(self, shape):
+        """Use the schedule's local capacity after CP and sequence parallel partitioning."""
+        config = self.config
+        self.padded_shape = None
+        if not config.reduce_variable_seq_shape_p2p_comm:
+            return
+        # ChunkPipe has its own wire layout. Standalone MTP may change the pipeline width.
+        if getattr(config, "enable_chunkpipe", False) or config.mtp_standalone:
+            return
+        if len(shape) != 3 or min(shape) < 1 or shape[-1] % 4:
+            raise ValueError(f"Expected positive SBH capacity with aligned hidden size, got {shape}")
+        self.padded_shape = tuple(shape)
 
     @property
     def is_pp_first_stage(self) -> bool:
@@ -309,7 +391,12 @@ class P2PCommunicator:
         tensor_recv_prev_func = None
         tensor_recv_next_func = None
 
-        if config.variable_seq_lengths or config.mtp_standalone:
+        if self.padded_shape is not None:
+            shape = self.padded_shape
+            tensor_send_next = _pack_padded_tensor(tensor_send_next, shape)
+            tensor_send_prev = _pack_padded_tensor(tensor_send_prev, shape)
+            recv_prev_shape = recv_next_shape = (shape[0] + 1, *shape[1:])
+        elif config.variable_seq_lengths or config.mtp_standalone:
             recv_prev_shape, recv_next_shape = self._communicate_shapes(
                 tensor_send_next, tensor_send_prev, recv_prev, recv_next
             )
@@ -384,6 +471,8 @@ class P2PCommunicator:
         if tensor_recv_next_func is not None:
             tensor_recv_next = tensor_recv_next_func()
 
+        if getattr(config, "enable_chunkpipe", False):
+            p2p_func = partial(_chunkpipe_p2p_ops, p2p_func, config)
         p2p_reqs = p2p_func(
             tensor_send_prev=tensor_send_prev,
             tensor_recv_prev=tensor_recv_prev,
@@ -414,6 +503,14 @@ class P2PCommunicator:
             # the request waits above record the stream dependencies instead; a
             # device synchronization is illegal inside the captured region.
             torch.cuda.synchronize()
+
+        if self.padded_shape is not None:
+            for key, tensor in (("recv_prev", tensor_recv_prev), ("recv_next", tensor_recv_next)):
+                if tensor is not None:
+                    if wait_on_reqs:
+                        _unpack_padded_tensor(tensor)
+                    else:
+                        reqs[key] = _PaddedReceive(reqs[key], tensor)
 
         return tensor_recv_prev, tensor_recv_next, reqs
 

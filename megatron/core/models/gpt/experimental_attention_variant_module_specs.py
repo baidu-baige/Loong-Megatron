@@ -428,6 +428,9 @@ def _validate_dsa_index_share_pipeline_split(config: TransformerConfig, local_la
             )
 
 
+validate_dsa_index_share_pipeline_split = _validate_dsa_index_share_pipeline_split
+
+
 def get_moe_layer_pattern(config: TransformerConfig) -> List[int]:
     """Parse config.moe_layer_freq to get per-layer MoE pattern (1=MoE, 0=dense).
 

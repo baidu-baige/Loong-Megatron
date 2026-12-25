@@ -1144,6 +1144,12 @@ def _roll_mtp_teacher(tensor, cp_group, packed_seq_params, cp_layout):
     return shifted.movedim(-1, 0).contiguous()
 
 
+def get_mtp_loss_scale(config: TransformerConfig, head_index: int) -> float:
+    """Return the auxiliary loss weight for a zero-based MTP depth."""
+    ratio = getattr(config, "mtp_loss_scaling_factor_decay_ratio", 1.0)
+    return config.mtp_loss_scaling_factor * ratio**head_index / config.mtp_num_layers
+
+
 def process_mtp_loss(
     hidden_states: Tensor,
     labels: Tensor,
@@ -1161,6 +1167,7 @@ def process_mtp_loss(
     mtp_input_mask: Optional[Tensor] = None,
     metric_avg_group: Optional[torch.distributed.ProcessGroup] = None,
     main_hidden_states: Optional[Tensor] = None,
+    source_loss_weight: Optional[Union[float, Tensor]] = None,
 ) -> Tensor:
     """Process Multi-Token Prediction (MTP) loss computation.
 
@@ -1191,6 +1198,8 @@ def process_mtp_loss(
         metric_avg_group (Optional[ProcessGroup]): Group used to average MTP logging metrics.
         main_hidden_states (Optional[Tensor]): Hidden states returned to the main model.
             Defaults to the first chunk of ``hidden_states``.
+        source_loss_weight (optional): Precomputed per-source loss weight for ChunkPipe SFT.
+            A scalar or token-shaped tensor replaces normalization by the MTP token count.
 
     Returns:
         Tensor: Main-model hidden states with the MTP loss attached.
@@ -1244,6 +1253,12 @@ def process_mtp_loss(
     # correctly scaled relative to the main loss gradients in finalize_model_grads.
     original_num_tokens = loss_mask.sum()
     cp_size = cp_group.size() if cp_group is not None else 1
+    if source_loss_weight is not None:
+        if config.calculate_per_token_loss or cp_size != 1:
+            raise ValueError("MTP source loss weighting requires CP1 and source-level averaging.")
+        source_loss_weight = torch.as_tensor(source_loss_weight, device=loss_mask.device)
+        if torch.broadcast_shapes(source_loss_weight.shape, loss_mask.shape) != loss_mask.shape:
+            raise ValueError("MTP source loss weight must broadcast to the target shape.")
     # Preserve CE-only behavior for config-like callers predating KD options.
     ce_enabled = getattr(config, "mtp_ce_loss_weight", 1.0) > 0
     kd_enabled = is_training and getattr(config, "mtp_kl_loss_weight", 0.0) > 0
@@ -1344,6 +1359,12 @@ def process_mtp_loss(
             correct, total = _compute_mtp_acceptance_counts(
                 mtp_logits, head_labels, layer_loss_mask, tp_group=tp_group, preds=mtp_preds
             )
+        if source_loss_weight is not None:
+            head_loss = head_loss * source_loss_weight
+            if ce_loss is not None:
+                ce_loss = ce_loss * source_loss_weight
+            if kd_loss is not None:
+                kd_loss = kd_loss * source_loss_weight
         # Only detached scalars escape with the loss, including during early backward.
         return (
             head_loss,
@@ -1456,7 +1477,7 @@ def process_mtp_loss(
                 combined_sum = combined_sum + config.mtp_kl_loss_weight * kd_sum
             mtp_loss_for_log = combined_sum
             ce_loss_for_log = ce_sum if ce_enabled else None
-            if not config.calculate_per_token_loss:
+            if not config.calculate_per_token_loss and source_loss_weight is None:
                 mtp_loss_for_log = (
                     mtp_loss_for_log * (normalization_tokens > 0).to(mtp_loss.dtype) * cp_size
                 ) / safe_normalization_tokens
@@ -1484,8 +1505,10 @@ def process_mtp_loss(
                 MTPLossLoggingHelper.save_kd_loss_to_tracker(
                     kd_sum, num_tokens, mtp_layer_number, config.mtp_num_layers, metric_avg_group
                 )
-        mtp_loss_scale = config.mtp_loss_scaling_factor / config.mtp_num_layers
-        if config.calculate_per_token_loss and getattr(
+        mtp_loss_scale = get_mtp_loss_scale(config, mtp_layer_number)
+        if source_loss_weight is not None:
+            mtp_loss_normalized = mtp_loss_scale * mtp_loss
+        elif config.calculate_per_token_loss and getattr(
             config, "mtp_normalize_loss_by_main_tokens", False
         ):
             # Preserve the loss as a sum. Gradient finalization divides the accumulated main
@@ -1601,13 +1624,25 @@ class MultiTokenPredictionLayer(MegatronModule):
                 "Hybrid MTP requires hybrid_submodules with either mtp_layer_pattern "
                 "or mtp_layer_config_list"
             )
-        if self.config.enable_mhc_connections and (
-            not self.is_hybrid_mtp or hybrid_submodules is None
-        ):
-            raise ValueError(
-                "Multi-token prediction with hyper connections requires the HybridModel "
-                "MTP contract: hybrid layer configuration and hybrid_submodules must be provided."
+        if self.config.enable_mhc_connections and not self.is_hybrid_mtp:
+            from megatron.core.transformer.hyper_connection_transformer_layer import (
+                HyperConnectionTransformerLayer,
             )
+
+            layer_spec = submodules.mtp_model_layer
+            uses_dsv4_transformer_layer = (
+                self.config.experimental_attention_variant == "dsv4_hybrid"
+                and isinstance(layer_spec, ModuleSpec)
+                and isinstance(layer_spec.module, type)
+                and issubclass(layer_spec.module, HyperConnectionTransformerLayer)
+                and submodules.e_proj is not None
+                and submodules.h_proj is not None
+            )
+            if not uses_dsv4_transformer_layer:
+                raise ValueError(
+                    "Multi-token prediction with hyper connections requires the HybridModel "
+                    "MTP contract or a DeepSeek-V4 mHC transformer layer with e_proj and h_proj."
+                )
         self.sequence_parallel = config.sequence_parallel
         self.submodules = submodules
         self.layer_number = layer_number + get_mtp_layer_offset(
@@ -2937,6 +2972,8 @@ class MultiTokenPredictionBlock(MegatronModule):
         if self.config.mtp_detach_heads:
             hidden_states = hidden_states.detach()
 
+        parallel_depths = self.config.mtp_connection_type == "parallel"
+        main_mtp_input = hidden_states
         hidden_state_mixing_enabled = self.config.mtp_hsm and self.training
         if hidden_state_mixing_enabled:
             hidden_state_history = [hidden_states]
@@ -2990,6 +3027,8 @@ class MultiTokenPredictionBlock(MegatronModule):
                     rng_tracker_name=self.hidden_state_mixing_rng_tracker_name,
                 )
                 hidden_state_history = list(rolled_older_hidden_states.unbind(0)) + [newest_entry]
+            elif parallel_depths:
+                hidden_states_input = main_mtp_input
             else:
                 hidden_states_input = hidden_states
 
