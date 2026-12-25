@@ -1,6 +1,7 @@
 # Copyright (c) 2024, NVIDIA CORPORATION. All rights reserved.
 import copy
 import logging
+import os
 import warnings
 from collections import defaultdict
 from dataclasses import astuple
@@ -603,8 +604,13 @@ def _get_megatron_optimizer_based_on_param_groups(
             if config.use_torch_optimizer_for_cpu_offload:
                 gpu_optimizer_cls = cpu_optimizer_cls
             if config.optimizer == 'adam':
-                gpu_optimizer_cls = Adam
-                cpu_optimizer_cls = CPUAdam
+                if config.use_deepspeed_cpu_adam:
+                    try:
+                        from deepspeed.ops.adam import DeepSpeedCPUAdam
+                    except ImportError:
+                        warnings.warn("DeepSpeed CPU Adam unavailable; using PyTorch AdamW.")
+                    else:
+                        cpu_optimizer_cls = DeepSpeedCPUAdam
                 optimizer_defaults = dict(
                     lr=config.lr,
                     weight_decay=config.weight_decay,
@@ -614,8 +620,6 @@ def _get_megatron_optimizer_based_on_param_groups(
                     fused=True,  # this flag is used to improve the performance of the cpu optimizer
                 )
             else:
-                gpu_optimizer_cls = SGD
-                cpu_optimizer_cls = CPUSGD
                 optimizer_defaults = dict(
                     lr=config.lr, weight_decay=config.weight_decay, momentum=config.sgd_momentum
                 )
@@ -628,6 +632,13 @@ def _get_megatron_optimizer_based_on_param_groups(
                 pin_cpu_grads=config.pin_cpu_grads,
                 pin_cpu_params=config.pin_cpu_params,
                 param_update_in_fp32=True,
+                grad_streaming=config.optimizer_offload_grad_streaming,
+                grad_streaming_bucket_bytes=config.optimizer_offload_grad_streaming_bucket_mb * 2**20,
+                contiguous_state=config.optimizer_cpu_offload_contiguous_state,
+                defer_sub_optimizers=(
+                    config.use_distributed_optimizer
+                    and not model_chunks[0].ddp_config.use_megatron_fsdp
+                ),
                 **optimizer_defaults,
             )
             init_state_fn = None
@@ -676,6 +687,25 @@ def _get_megatron_optimizer_based_on_param_groups(
                     kwargs.update({"store_param_remainders": config.store_param_remainders})
 
             optimizer = adam_cls(**kwargs)
+            if (
+                getattr(optimizer, "master_weights", False)
+                and getattr(optimizer, "master_weight_dtype", None) == torch.float32
+                and getattr(optimizer, "exp_avg_dtype", None) == torch.bfloat16
+                and getattr(optimizer, "exp_avg_sq_dtype", None) == torch.bfloat16
+                and hasattr(optimizer, "step_with_buffer_for_bf16_m_v")
+                and hasattr(optimizer, "original_step")
+                and os.getenv("USE_BF16_BUFFER", "true").lower() == "true"
+                and any(
+                    not optimizer.store_param_remainders or param.dtype != torch.bfloat16
+                    for group in optimizer.param_groups
+                    for param in group["params"]
+                )
+            ):
+                raise ValueError(
+                    "This Transformer Engine FusedAdam BF16 moment-buffer implementation "
+                    "aliases its second-moment buffer with full FP32 master weights. "
+                    "Set USE_BF16_BUFFER=false to retain the configured master and moment dtypes."
+                )
 
             def init_state_fn(opt, config=None):
                 for group in opt.param_groups:

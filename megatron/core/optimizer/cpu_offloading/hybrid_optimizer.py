@@ -1,8 +1,28 @@
 # Copyright (c) 2025, NVIDIA CORPORATION and Alibaba PAI. All rights reserved.
+import warnings
 from collections import defaultdict
+from dataclasses import dataclass
 from typing import Dict
 
 import torch
+
+
+@dataclass(frozen=True)
+class FP8CPUOffloadProxy:
+    """A blockwise model parameter and the owned range of its CPU master."""
+
+    model_param: torch.Tensor
+    start: int
+    end: int
+
+    def source_shard(self):
+        from megatron.core.fp8_utils import dequantize_fp8_tensor
+
+        get_initializer = getattr(self.model_param, "get_high_precision_init_val", None)
+        source = get_initializer() if get_initializer is not None else None
+        if source is None:
+            source = dequantize_fp8_tensor(self.model_param)
+        return source.reshape(-1)[self.start : self.end]
 
 
 def _param_generator(cpu_optimizer):
@@ -52,6 +72,11 @@ class HybridDeviceOptimizer(torch.optim.Optimizer):
         pin_cpu_grads: bool = True,
         pin_cpu_params: bool = True,
         overlap_cpu_optimizer_d2h_h2d: bool = True,
+        grad_streaming: bool = False,
+        grad_streaming_bucket_bytes: int = 4 * 2**30,
+        contiguous_state: bool = False,
+        defer_sub_optimizers: bool = False,
+        dp_zero_layout=None,
         **kwargs,
     ):
         super(HybridDeviceOptimizer, self).__init__(
@@ -64,6 +89,9 @@ class HybridDeviceOptimizer(torch.optim.Optimizer):
                 "pin_cpu_grads": pin_cpu_grads,
                 "pin_cpu_params": pin_cpu_params,
                 "overlap_cpu_optimizer_d2h_h2d": overlap_cpu_optimizer_d2h_h2d,
+                "grad_streaming": grad_streaming,
+                "grad_streaming_bucket_bytes": grad_streaming_bucket_bytes,
+                "contiguous_state": contiguous_state,
                 **kwargs,
             },
         )
@@ -75,9 +103,17 @@ class HybridDeviceOptimizer(torch.optim.Optimizer):
         self.pin_cpu_params = pin_cpu_params
         self.overlap_cpu_optimizer_d2h_h2d = overlap_cpu_optimizer_d2h_h2d
         self.param_update_in_fp32 = param_update_in_fp32
+        self.grad_streaming = grad_streaming
+        self.grad_streaming_bucket_bytes = grad_streaming_bucket_bytes
+        if grad_streaming and grad_streaming_bucket_bytes <= 0:
+            raise ValueError("CPU optimizer gradient streaming bucket size must be positive.")
+        self.contiguous_state = contiguous_state
+        self._dp_zero_layout = dp_zero_layout
         self.sub_optimizer_kwargs = kwargs
 
-        self._init_sub_optimizers()
+        # Ordinary DistributedOptimizer reconstructs HDO with process-local shards.
+        if not defer_sub_optimizers:
+            self._init_sub_optimizers()
         self._register_load_state_dict_hooks()
 
     def _set_gpu_optimizer_grads(self):
@@ -114,6 +150,21 @@ class HybridDeviceOptimizer(torch.optim.Optimizer):
                 self.cpu_copy_map_grad[param].data.copy_(grad, non_blocking=True)
             self._cpu_optimizer_map_data_event[optimizer] = self._d2h_stream.record_event()
 
+    def _stage_cpu_optimizer_grads(self, optimizer, buffer):
+        offset = 0
+        with torch.cuda.stream(self._d2h_stream):
+            for param in _param_generator(optimizer):
+                size = param.numel() * param.element_size()
+                gpu_param = self.cpu_copys_map_gpu_param[param]
+                grad = getattr(gpu_param, "decoupled_grad", gpu_param.grad)
+                param.requires_grad_(False)
+                param.grad = None
+                if grad is not None:
+                    param.grad = buffer[offset : offset + size].view(param.dtype).view(param.shape)
+                    param.grad.copy_(grad, non_blocking=True)
+                offset += (size + 15) // 16 * 16
+            return self._d2h_stream.record_event()
+
     def _register_param_copy_back_gpu_hook(self):
         def param_copy_back_gpu_hook_closure():
             def param_copy_back_gpu_hook(optimizer, args, kwargs):
@@ -121,6 +172,8 @@ class HybridDeviceOptimizer(torch.optim.Optimizer):
                 with torch.cuda.stream(self._h2d_stream):
                     for param in _param_generator(optimizer):
                         gpu_param = self.cpu_copys_map_gpu_param[param]
+                        if hasattr(gpu_param, "fp8_cpu_offload"):
+                            continue
                         gpu_param.data.copy_(param.data, non_blocking=True)
                 self._h2d_stream.record_event().wait(torch.cuda.current_stream())
 
@@ -161,22 +214,42 @@ class HybridDeviceOptimizer(torch.optim.Optimizer):
 
         self._set_gpu_optimizer_grads()
         self._d2h_stream.wait_stream(torch.cuda.current_stream())
-        with torch.cuda.stream(self._d2h_stream):
-            self._set_sub_optimizer_grads()
+        streamed_events = {}
+        if self.grad_streaming:
+            for index, optimizer in enumerate(self.cpu_optimizers[:2]):
+                streamed_events[index] = self._stage_cpu_optimizer_grads(
+                    optimizer, self._grad_staging_buffers[index]
+                )
+        else:
+            with torch.cuda.stream(self._d2h_stream):
+                self._set_sub_optimizer_grads()
 
         # Step the sub-optimizers.
         if self.gpu_optimizer:
             self.gpu_optimizer.step(closure)
 
-        for cpu_optimizer in self.cpu_optimizers:
-            d2h_event = self._cpu_optimizer_map_data_event.pop(cpu_optimizer, None)
+        for index, cpu_optimizer in enumerate(self.cpu_optimizers):
+            d2h_event = (
+                streamed_events.pop(index)
+                if self.grad_streaming
+                else self._cpu_optimizer_map_data_event.pop(cpu_optimizer, None)
+            )
             if d2h_event is not None:
                 d2h_event.synchronize()
             cpu_optimizer.step(closure)
+            if self.grad_streaming:
+                for param in _param_generator(cpu_optimizer):
+                    param.grad = None
+                next_index = index + 2
+                if next_index < len(self.cpu_optimizers):
+                    streamed_events[next_index] = self._stage_cpu_optimizer_grads(
+                        self.cpu_optimizers[next_index], self._grad_staging_buffers[index % 2]
+                    )
 
         # Sync state and param_groups to HDO after each step.
         # NOTE: It is possible for the optimizer to change the properties
         #   in param_groups.
+        self._bind_contiguous_cpu_state()
         self._sync_sub_optimizers_state_to_hdo()
 
     def _init_sub_optimizers(self):
@@ -202,7 +275,28 @@ class HybridDeviceOptimizer(torch.optim.Optimizer):
         self.fp32_param_to_orig_param = {v: k for k, v in self.param_to_fp32_param.items()}
 
         self.cpu_optimizers = []
-        if self.overlap_cpu_optimizer_d2h_h2d:
+        self._grad_staging_buffers = []
+        if self.grad_streaming:
+            max_bytes = 0
+            for group in self.cpu_param_groups:
+                batch = []
+                batch_bytes = 0
+                for param in group["params"]:
+                    size = (param.numel() * param.element_size() + 15) // 16 * 16
+                    if batch and batch_bytes + size > self.grad_streaming_bucket_bytes:
+                        self.cpu_optimizers.append(self.cpu_optimizer_cls([{**group, "params": batch}]))
+                        batch, batch_bytes = [], 0
+                    batch.append(param)
+                    batch_bytes += size
+                    max_bytes = max(max_bytes, batch_bytes)
+                if batch:
+                    self.cpu_optimizers.append(self.cpu_optimizer_cls([{**group, "params": batch}]))
+            if self.cpu_optimizers:
+                self._grad_staging_buffers = [
+                    torch.empty(max_bytes, dtype=torch.uint8, device="cpu", pin_memory=self.pin_cpu_grads)
+                    for _ in self.cpu_optimizers[:2]
+                ]
+        elif self.overlap_cpu_optimizer_d2h_h2d:
             self.cpu_optimizers = self.build_cpu_optimizer_list(
                 self.cpu_optimizer_cls, self.cpu_param_groups
             )
@@ -214,15 +308,94 @@ class HybridDeviceOptimizer(torch.optim.Optimizer):
         else:
             self.gpu_optimizer = None
 
+        previous_arenas = (
+            getattr(self, "_cpu_state_arenas", {}) if self._dp_zero_layout is not None else {}
+        )
+        self._cpu_state_arenas = {}
+        self._cpu_state_slices = {}
+        if (self.contiguous_state or self._dp_zero_layout is not None) and self.cpu_optimizers:
+            if self.gpu_optimizer is not None or not all(
+                isinstance(opt, (torch.optim.AdamW, torch.optim.Adam))
+                or type(opt).__name__ == "DeepSpeedCPUAdam"
+                for opt in self.cpu_optimizers
+            ):
+                warnings.warn("Contiguous CPU state requires fully offloaded Adam.")
+            else:
+                if self._dp_zero_layout is None:
+                    length = 0
+                    for optimizer in self.cpu_optimizers:
+                        for param in _param_generator(optimizer):
+                            self._cpu_state_slices[param] = slice(length, length + param.numel())
+                            length += param.numel()
+                else:
+                    lengths, slices = self._dp_zero_layout
+                    length = sum(lengths)
+                    self._cpu_state_slices = {
+                        self.param_to_inner_param[param]: span for param, span in slices.items()
+                    }
+                self._cpu_state_arenas = previous_arenas or {
+                    key: torch.zeros(
+                        length, dtype=torch.float32, device="cpu", pin_memory=self.pin_cpu_params
+                    )
+                    for key in ("master_param", "exp_avg", "exp_avg_sq")
+                }
+                for param, span in self._cpu_state_slices.items():
+                    view = self._cpu_state_arenas["master_param"][span].view(param.shape)
+                    if not previous_arenas or self._dp_zero_layout is None:
+                        view.copy_(param.detach())
+                    param.data = view
+                if self._dp_zero_layout is not None:
+                    self._bind_contiguous_cpu_state()
+                    if not previous_arenas:
+                        self._sync_sub_optimizers_state_to_hdo()
+
         self.cpu_copy_map_grad: Dict[torch.Tensor, torch.Tensor] = defaultdict(torch.Tensor)
         self._d2h_stream = torch.cuda.current_stream()
         self._h2d_stream = torch.cuda.current_stream()
-        if self.overlap_cpu_optimizer_d2h_h2d:
+        if self.overlap_cpu_optimizer_d2h_h2d or self.grad_streaming:
             self._d2h_stream = torch.cuda.Stream()
             self._h2d_stream = torch.cuda.Stream()
         self._cpu_optimizer_map_data_event = dict()
 
         self._register_param_copy_back_gpu_hook()
+
+    @torch.no_grad()
+    def _bind_contiguous_cpu_state(self):
+        if not self._cpu_state_arenas:
+            return
+        for optimizer in self.cpu_optimizers:
+            for param in _param_generator(optimizer):
+                state = (
+                    optimizer.state[param] if self._dp_zero_layout is not None
+                    else optimizer.state.get(param, {})
+                )
+                if self._dp_zero_layout is not None:
+                    deep_speed = type(optimizer).__name__ == "DeepSpeedCPUAdam"
+                    step = state.get("step", 0)
+                    if deep_speed:
+                        state["step"] = int(step)
+                    elif not isinstance(step, torch.Tensor):
+                        state["step"] = torch.tensor(float(step), dtype=torch.float32)
+                for key in ("exp_avg", "exp_avg_sq"):
+                    moment = state.get(key)
+                    if moment is None and self._dp_zero_layout is None:
+                        continue
+                    view = self._cpu_state_arenas[key][self._cpu_state_slices[param]].view(param.shape)
+                    if moment is not None and moment.data_ptr() != view.data_ptr():
+                        view.copy_(moment)
+                    state[key] = view
+
+    def get_dp_zero_state_arenas(self):
+        """Return the CPU DP-zero storage while the optimizer state still aliases it."""
+        if self._dp_zero_layout is None or not self._cpu_state_arenas:
+            return None
+        for outer, span in self._dp_zero_layout[1].items():
+            state = self.state.get(outer, {})
+            for key, arena in self._cpu_state_arenas.items():
+                tensor = state.get(key)
+                if tensor is None or tensor.data_ptr() != arena[span].data_ptr():
+                    return None
+        return self._cpu_state_arenas
 
     @staticmethod
     def build_cpu_optimizer_list(cpu_optimizer_cls, cpu_param_groups):
@@ -271,19 +444,35 @@ class HybridDeviceOptimizer(torch.optim.Optimizer):
             for param in group["params"]:
                 orig_param = param
                 cpu_copy = False
-                if offload_params_numel < offload_threshold and param.is_cuda:
-                    param = param.detach().clone().cpu().pin_memory()
+                promote_to_fp32 = self.param_update_in_fp32 and param.dtype != torch.float32
+                proxy = getattr(param, "fp8_cpu_offload", None)
+                if proxy is not None:
+                    param = getattr(self, "param_to_fp32_param", {}).get(orig_param)
+                    if param is None:
+                        source = proxy.source_shard()
+                        param = source.detach().to(device="cpu", dtype=torch.float32, copy=True)
+                        clear_initializer = getattr(
+                            proxy.model_param, "clear_high_precision_init_val", None
+                        )
+                        if clear_initializer is not None:
+                            clear_initializer()
+                    cpu_copy = True
+                    promote_to_fp32 = True
+                elif offload_params_numel < offload_threshold and param.is_cuda:
+                    dtype = torch.float32 if promote_to_fp32 else param.dtype
+                    param = param.detach().to(device="cpu", dtype=dtype)
                     offload_params_numel += param.numel()
                     cpu_copy = True
-                if self.param_update_in_fp32 and param.dtype != torch.float32:
-                    param = param.detach().clone().float()
-                    if cpu_copy and self.pin_cpu_params:
-                        param = param.pin_memory()
-                    param_to_fp32_param[orig_param] = param
+                elif promote_to_fp32:
+                    param = param.detach().to(dtype=torch.float32, copy=True)
 
                 if cpu_copy:
+                    if self.pin_cpu_params:
+                        param = param.pin_memory()
                     gpu_params_map_cpu_copy[orig_param] = param
                     cpu_copys_map_gpu_param[param] = orig_param
+                if promote_to_fp32:
+                    param_to_fp32_param[orig_param] = param
 
                 if param.is_cuda:
                     gpu_group["params"].append(param)
@@ -360,10 +549,14 @@ class HybridDeviceOptimizer(torch.optim.Optimizer):
             for group in optimizer.param_groups:
                 for param in group["params"]:
                     orig_param = self.inner_param_to_orig_param[param]
-                    new_state[param] = self.state[orig_param]
+                    new_state[param] = self.state.setdefault(orig_param, {})
             optimizer.state = new_state
         self._update_fp32_params_by_new_state()
         self._move_new_state_to_right_device()
+        self._bind_contiguous_cpu_state()
+        if self._dp_zero_layout is not None and self._cpu_state_arenas:
+            for param in self._dp_zero_layout[1]:
+                self.state[param]["master_param"] = self.param_to_inner_param[param]
 
     def _sync_hdo_param_groups_to_sub_optimizers(self):
         """Sync HDO new param_groups attribute (e.g. lr, wd, etc.) to sub-optimizers."""
@@ -392,14 +585,21 @@ class HybridDeviceOptimizer(torch.optim.Optimizer):
         for optimizer in self.sub_optimizers:
             for param, state in optimizer.state.items():
                 for k, v in state.items():
+                    if k == "step" and type(optimizer).__name__ == "DeepSpeedCPUAdam":
+                        self.state[self.inner_param_to_orig_param[param]][k] = state[k] = int(v)
+                        continue
                     if not isinstance(v, torch.Tensor):
                         continue
                     orig_param = self.inner_param_to_orig_param.get(param, param)
                     # Both owners may use the same Torch optimizer class.
                     if optimizer is not self.gpu_optimizer:
-                        self.state[orig_param][k] = state[k] = v.to("cpu")
+                        if k in ("exp_avg", "exp_avg_sq") and v.is_floating_point():
+                            v = v.to(device="cpu", dtype=param.dtype)
+                        else:
+                            v = v.to("cpu")
                     else:
-                        self.state[orig_param][k] = state[k] = v.to("cuda")
+                        v = v.to(param.device)
+                    self.state[orig_param][k] = state[k] = v
 
     def _update_fp32_params_by_new_state(self):
         if not self.param_update_in_fp32:
@@ -424,7 +624,7 @@ class HybridDeviceOptimizer(torch.optim.Optimizer):
         overwrite the loaded model parameter on the first optimizer step.
         """
         for param, inner_param in self.param_to_inner_param.items():
-            if inner_param is not param:
+            if inner_param is not param and not hasattr(param, "fp8_cpu_offload"):
                 inner_param.copy_(param)
 
     def _register_load_state_dict_hooks(self):
@@ -516,7 +716,13 @@ class HybridDeviceOptimizer(torch.optim.Optimizer):
                 learning_rates[index] = group["lr"]
                 group["lr"] = 0.0
             for param in group["params"]:
-                param.grad = torch.randn_like(param)
+                proxy = getattr(param, "fp8_cpu_offload", None)
+                if proxy is None:
+                    param.grad = torch.randn_like(param)
+                else:
+                    param.decoupled_grad = torch.zeros(
+                        proxy.end - proxy.start, dtype=torch.float32, device=param.device
+                    )
         try:
             self.step()
         finally:

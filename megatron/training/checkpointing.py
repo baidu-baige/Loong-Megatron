@@ -308,6 +308,7 @@ def check_checkpoint_args(
     checkpoint_config: dict | None = None,
     check_training_state: bool = True,
     ckpt_format: Optional[str] = None,
+    legacy_add_position_embedding: bool = True,
 ):
     """Ensure fixed arguments for a model are the same for the input
     arguments and the one retrieved from checkpoint.
@@ -359,7 +360,7 @@ def check_checkpoint_args(
     _compare('gdp_num_householder', default=3, config_section='model.transformer')
     # Preserve the existing load policy: changing RoPE to YaRN is supported.
     # Exact position_embedding_type equality would introduce a new restriction.
-    _compare('add_position_embedding', default=True)
+    _compare('add_position_embedding', default=legacy_add_position_embedding)
     if cfg.model.transformer.wide_residual is not None or hasattr(
         checkpoint_args, 'wide_residual_num_streams'
     ):
@@ -1743,6 +1744,12 @@ def maybe_save_dataloader_state(
     if train_iterator is None or dataloader_save_path is None or dataloader_save_path == '':
         return
 
+    if isinstance(train_iterator, list):
+        # Virtual pipeline ranks use one iterator per model chunk. The first stage owns the data.
+        train_iterator = train_iterator[0] if train_iterator else None
+        if train_iterator is None:
+            return
+
     # If dataloader doesn't support saving state, raise an error.
     if not hasattr(train_iterator.iterable, 'save_state'):
         raise RuntimeError(
@@ -2886,6 +2893,7 @@ def load_checkpoint(
     ckpt_step=_UNSET,
     pretrained_checkpoint=_UNSET,
     non_persistent_ckpt_type=_UNSET,
+    legacy_add_position_embedding: bool = True,
 ):
     """Load a model checkpoint and return the iteration.
     strict (bool): whether to strictly enforce that the keys in
@@ -2899,6 +2907,8 @@ def load_checkpoint(
         (loading ``load`` rather than the pretrained checkpoint, and not finetuning), only the
         selected keys (plus router expert bias) are requested and the model is loaded
         non-strictly. Pass the same filter that was used on save.
+    legacy_add_position_embedding (bool): default only for checkpoints whose args omit
+        add_position_embedding. Explicit checkpoint values are always checked.
     restore_training_state (bool): restore optimizer, scheduler, rerun and data
         progress. Defaults to False; training resume must explicitly opt in.
         RNG loading remains independently controlled.
@@ -3563,6 +3573,7 @@ def load_checkpoint(
             skip_args=skip_args,
             checkpoint_config=checkpoint_config,
             check_training_state=restore_training_state,
+            legacy_add_position_embedding=legacy_add_position_embedding,
             ckpt_format=load_format,
         )
 
@@ -3630,14 +3641,14 @@ def load_checkpoint(
         try:
             with load_ctx():
                 module.load_state_dict(state_dict, strict=strict)
-        except Exception as e:
+        except Exception as error:
             if not strict:
                 raise
-            if strict:
-                # Fallback support for backward compatibility breaking changes in TransformerEngine
-                with load_ctx():
-                    load_return = module.load_state_dict(state_dict, strict=False)
-                print(f'load_return: {load_return}')
+            logger.warning("Strict model state loading failed: %s", error)
+            # Fallback support for backward compatibility breaking changes in TransformerEngine.
+            with load_ctx():
+                load_return = module.load_state_dict(state_dict, strict=False)
+            print(f'load_return: {load_return}')
 
     # Megatron-FSDP DTensors are loaded into the model buffers in-place above.
     # Replaying the translated raw state dict through ``load_state_dict`` would

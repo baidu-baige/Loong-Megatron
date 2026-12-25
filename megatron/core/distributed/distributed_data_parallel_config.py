@@ -67,6 +67,9 @@ class DistributedDataParallelConfig:
        value of max(40000000, 1000000 * dp_size) parameters (larger DP sizes need larger
        buckets to ensure collectives do not become latency-bound)."""
 
+    force_turn_on_bucketing: bool = field(default=False, kw_only=True)
+    """Preserve the configured bucket size on all physical and virtual pipeline stages."""
+
     num_buckets: Optional[int] = None
     """Number of buckets for data-parallel communication. Should only specify one of
        `bucket_size` and `num_buckets`. If `num_buckets` is specified, `bucket_size`
