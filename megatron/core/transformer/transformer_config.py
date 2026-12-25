@@ -657,6 +657,11 @@ class TransformerConfig(ModelParallelConfig):
     """If True, sets torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction=False to
     prevent matmul from using reduced precision accumulation when using BF16."""
 
+    use_fp32_dtype_for_param_pattern: list[str] | str | None = field(
+        default=None, metadata={"argparse_meta": {"type": str, "nargs": "*"}}
+    )
+    """Keep floating-point parameters and buffers with matching name substrings in FP32."""
+
     ####################
     # fusion
     ####################
@@ -786,6 +791,12 @@ class TransformerConfig(ModelParallelConfig):
     choices (1) 'tensorwise' uses per tensor current scaling recipe, (2) 'delayed'
     uses delayed scaling recipe, 3) 'mxfp8' for Blackwell architecture only,
     4) 'blockwise' for blockwise scaling recipe, 5) 'custom' for custom quantization recipe."""
+
+    selective_fp8: bool = field(default=False, kw_only=True)
+    """Restrict FP8 to linear layers selected by the configured policy."""
+
+    selective_fp8_allowed_ub_names: Optional[List[str]] = field(default=None, kw_only=True)
+    """Communication buffer names allowed to use FP8 without a dynamic policy."""
 
     fp8_param: bool = False
     """If set, keep the parameters in fp8 precision to save memory. This option must be used
@@ -1945,6 +1956,10 @@ class TransformerConfig(ModelParallelConfig):
             setattr(new_config, name, value)
         return new_config
 
+    def _validate_dsv4_tensor_parallelism(self) -> None:
+        """The native DSv4 hybrid attention implementation is not sharded."""
+        assert self.tensor_model_parallel_size == 1, "DSv4 Hybrid Attention only supports TP size 1."
+
     def _validate_cp_layouts(self) -> None:
         """Validate context-parallel layout settings."""
         if self.linear_cp_mode == "chunkwise" and self.linear_cp_layout != "contiguous":
@@ -2297,9 +2312,7 @@ class TransformerConfig(ModelParallelConfig):
             assert all(
                 ratio in [0, 4, 128] for ratio in self.csa_compress_ratios
             ), "csa_compress_ratios must be 0, 4, or 128"
-            assert (
-                self.tensor_model_parallel_size == 1
-            ), "DSv4 Hybrid Attention only supports TP size 1."
+            self._validate_dsv4_tensor_parallelism()
             if self.context_parallel_size > 1 and self.attention_cp_layout != "contiguous":
                 raise ValueError(
                     "DSv4 context parallelism requires attention_cp_layout='contiguous'."
@@ -2386,6 +2399,11 @@ class TransformerConfig(ModelParallelConfig):
                         "Specify a Python import path (e.g., package.module.quantizer_factory) "
                         "via --fp8-quantizer-factory."
                     )
+
+        if self.selective_fp8 and not self.fp8:
+            raise ValueError("selective_fp8 requires fp8")
+        if self.selective_fp8_allowed_ub_names and not self.selective_fp8:
+            raise ValueError("selective_fp8_allowed_ub_names requires selective_fp8")
 
         if self.fp8_param and not self.fp8:
             raise ValueError("fp8_param must be used together with fp8 mode.")
@@ -5491,6 +5509,9 @@ class MLATransformerConfig(TransformerConfig):
 
     v_head_dim: int = 128
     """Dimension of the head in the V projection."""
+
+    padding_v_to_qk_dim: bool = False
+    """Zero-pad MLA values to the QK head dimension when V is narrower."""
 
     normalization: str = "RMSNorm"
     """Default normalization layer for MLA models is RMSNorm."""

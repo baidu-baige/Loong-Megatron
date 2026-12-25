@@ -1127,10 +1127,30 @@ def num_floating_point_operations(
             linear_flops = 0
             num_standard_attention_layers = num_layers
 
-        if transformer_cfg.multi_latent_attention:
-            assert not group_query_attention
         expanded = 0
-        if transformer_cfg.experimental_attention_variant == "dsa":
+        if (
+            transformer_cfg.multi_latent_attention
+            and transformer_cfg.experimental_attention_variant != "dsv4_hybrid"
+        ):
+            assert not group_query_attention
+        if transformer_cfg.experimental_attention_variant == "dsv4_hybrid":
+            from megatron.core.models.hybrid.hybrid_layer_allocation import Symbols
+
+            ratios = transformer_cfg.csa_compress_ratios
+            valid_ratios = Symbols.DSV4_COMPRESS_RATIO_MAP.values()
+            if ratios is None or len(ratios) != num_layers or any(r not in valid_ratios for r in ratios):
+                raise ValueError(
+                    "DSv4 FLOPs require one supported compression ratio per decoder and MTP layer."
+                )
+            counts = {
+                symbol: ratios.count(ratio)
+                for symbol, ratio in Symbols.DSV4_COMPRESS_RATIO_MAP.items()
+            }
+            expanded = _dsv4_attention_flops(
+                transformer_cfg, counts, total_real_tokens_in_batch, seqlen_squared_sum_in_batch
+            )
+            num_standard_attention_layers = 0
+        elif transformer_cfg.experimental_attention_variant == "dsa":
             from megatron.core.transformer.experimental_attention_variant.dsa import DSAttention
 
             attention_type = DSAttention
@@ -1477,6 +1497,7 @@ def pretrain(
 
     if cfg_container.model.transformer.fine_grained_activation_offloading:
         from megatron.core.pipeline_parallel.utils import set_ideal_affinity_for_current_gpu
+
         set_ideal_affinity_for_current_gpu()
 
 
@@ -1863,9 +1884,11 @@ def pretrain(
     if wandb_writer:
         # Add job name to the wandb config to make it easier to run more singleton dependency jobs.
         # A relaunch resumes the same wandb run, which may hold an earlier job name.
-        wandb_writer.config.update(
-            {'slurm_job_name': os.getenv("SLURM_JOB_NAME", "N/A")}, allow_val_change=True
-        )
+        job_config = {'slurm_job_name': os.getenv("SLURM_JOB_NAME", "N/A")}
+        if os.environ.get('ENABLE_SWANLAB') == '1':
+            wandb_writer.config.update(job_config)
+        else:
+            wandb_writer.config.update(job_config, allow_val_change=True)
 
     # OTel: megatron.startup deliberately stays open into train() -- its
     # preamble (weight-hash check, sniff test, cuda-graph setup) is init, not
@@ -5966,10 +5989,14 @@ def backfill_consumed_samples_from_iteration():
 
 def broadcast_data_flags(*, do_train, do_valid, do_test):
     """Broadcast rank 0's train/valid/test availability flags into the TrainState."""
+    cpu_preprocess = get_run_config().dist.preprocess_data_on_cpu
     flags = torch.tensor(
-        [int(do_train), int(do_valid), int(do_test)], dtype=torch.long, device='cuda'
+        [int(do_train), int(do_valid), int(do_test)],
+        dtype=torch.long,
+        device='cpu' if cpu_preprocess else 'cuda',
     )
-    torch.distributed.broadcast(flags, 0)
+    if not cpu_preprocess:
+        torch.distributed.broadcast(flags, 0)
 
     train_state = get_train_state()
     train_state.do_train = train_state.do_train or flags[0].item()

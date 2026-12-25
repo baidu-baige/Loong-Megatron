@@ -417,6 +417,9 @@ def tuple_type(x):
 
 def validate_args(args, defaults={}):
 
+    if args.preprocess_data_on_cpu:
+        args.distributed_backend = "gloo"
+
     # Prep for checkpoint conversion. CheckpointConfig.validate() checks the prerequisites below;
     # the legacy argument copy keeps the derived flag for its remaining readers.
     if args.ckpt_convert_format is not None:
@@ -1305,7 +1308,8 @@ def validate_args(args, defaults={}):
     # across batches/microbatches. Due to additional communication overhead
     # during pipeline parallelism, it should not be set if sequence length
     # is constant during training.
-    args.variable_seq_lengths = False
+    if getattr(args, 'variable_seq_lengths', None) is None:
+        args.variable_seq_lengths = False
     if args.mock_data and args.sft and args.sft_mock_dataset_config_json is None:
         args.sft_mock_dataset_config_json = json.dumps(
             {
@@ -1320,7 +1324,7 @@ def validate_args(args, defaults={}):
     # disable async_tensor_model_parallel_allreduce when
     # model parallel memory optimization is enabled
     if (args.tensor_model_parallel_size > 1 or args.context_parallel_size > 1) \
-        and get_device_arch_version() < 10:
+        and not args.preprocess_data_on_cpu and get_device_arch_version() < 10:
         # CUDA_DEVICE_MAX_CONNECTIONS requirement no longer exists since the Blackwell architecture
         if args.use_torch_fsdp2 or args.use_megatron_fsdp:
             fsdp_impl = "Torch-FSDP2" if args.use_torch_fsdp2 else "Megatron-FSDP"
@@ -1342,10 +1346,11 @@ def validate_args(args, defaults={}):
                 "which depends on which parallelization you want to prioritize.",
                 args.rank,
             )
-        else:
-            assert os.environ.get('CUDA_DEVICE_MAX_CONNECTIONS') == "1", \
-                "Using tensor model parallelism or context parallelism require setting the environment variable " \
-                "CUDA_DEVICE_MAX_CONNECTIONS to 1"
+        elif os.environ.get('CUDA_DEVICE_MAX_CONNECTIONS') != "1":
+            if args.sequence_parallel:
+                warn_rank_0("Using sequence parallelism performs best with CUDA_DEVICE_MAX_CONNECTIONS=1.", args.rank)
+            elif args.tensor_model_parallel_size > 1:
+                warn_rank_0("Using async gradient all-reduce performs best with CUDA_DEVICE_MAX_CONNECTIONS=1.", args.rank)
 
     # Setting FSDP communication groups for high priority streams for Blackwell and later architectures
     # Assigning high priority to communication streams ensures that communication kernels are scheduled
@@ -2378,6 +2383,12 @@ def _add_network_size_args(parser):
 
     group = parser.add_argument_group(title='network size')
 
+    group.add_argument(
+        '--variable-seq-lengths',
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Exchange pipeline tensor shapes for batches with variable sequence lengths.",
+    )
     group.add_argument('--encoder-num-layers', type=int, default=None,
                        help='Number of encoder transformer layers.')
     group.add_argument('--decoder-num-layers', type=int, default=None,
@@ -3406,6 +3417,8 @@ def _add_mla_args(parser):
                        help="Dimension of the position embedding in the QK projection.")
     group.add_argument('--v-head-dim', type=int, default=128,
                        help="Dimension of the head in the V projection.")
+    group.add_argument('--padding-v-to-qk-dim', action='store_true',
+                       help="Zero-pad MLA values when their head dimension is smaller than QK.")
     group.add_argument('--rotary-scaling-factor', type=float, default=1.0,
                        help="Rotary scaling factor for the rotary embeddings.")
     group.add_argument('--original-max-position-embeddings', type=int, default=4096,

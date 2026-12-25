@@ -79,6 +79,36 @@ except (ImportError, ModuleNotFoundError):
     GroupedTensor = None
     HAVE_TE_GROUPED_TENSOR_CLASS = False
 
+_selective_fp8_policy = None
+
+
+def register_selective_fp8_init_decision(fn):
+    """Install the application policy for subsequently constructed linear layers."""
+    global _selective_fp8_policy
+    _selective_fp8_policy = fn
+
+
+def use_fp8_for_linear(config, te_cls, ub_name, is_expert, num_gemms):
+    """Resolve once at construction so initialization and forward share the decision."""
+    if _selective_fp8_policy is None:
+        return ub_name in (config.selective_fp8_allowed_ub_names or ())
+    return _selective_fp8_policy(
+        config,
+        te_cls=te_cls,
+        ub_name=ub_name,
+        init_kwargs={"is_expert": is_expert, "num_gemms": num_gemms},
+    )
+
+
+def validate_selective_fp8_coverage(model):
+    """Check dense and grouped linear modules configured for selective FP8."""
+    for name, module in model.named_modules():
+        if not getattr(getattr(module, "config", None), "selective_fp8", False):
+            continue
+        if hasattr(module, "te_quant_params") and not hasattr(module, "_selective_fp8_disabled"):
+            raise RuntimeError(f"Missing selective FP8 decision for {name}")
+
+
 if HAVE_TE:
     from megatron.core.extensions.transformer_engine import (
         TEColumnParallelLinear,

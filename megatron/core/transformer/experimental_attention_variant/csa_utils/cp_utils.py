@@ -11,7 +11,7 @@ from megatron.core.fusions.fused_mla_yarn_rope_apply import fused_mla_rope_inpla
 from megatron.core.models.common.embeddings.rope_utils import _apply_rotary_pos_emb_bshd
 
 from . import packed_layout
-from .packed_sparse_attention import indexer_topk
+from .packed_sparse_attention import indexer_topk, reference_packed_indexer_topk
 
 
 def _thd_cp_position_ids(
@@ -269,6 +269,8 @@ def compute_cp_indexer_topk(
     indexer_softmax_scale: float,
     max_seqlen_q: int,
     deterministic: bool = False,
+    *,
+    use_fused: bool = True,
 ) -> Tuple[Optional[torch.Tensor], Optional[Tuple[torch.Tensor, torch.Tensor, torch.Tensor]]]:
     """Return local top-k and its local-Q/full-K packed layout."""
     topk_width = int(topk_width)
@@ -291,6 +293,23 @@ def compute_cp_indexer_topk(
     if max_seqlen_kv == 0:
         topk = torch.full(
             (l_local, topk_width), -1, device=q_indexer_local.device, dtype=torch.int32
+        )
+        return topk, (cu_q_topk, cu_k_topk, q_causal_offsets)
+
+    if not use_fused:
+        topk = reference_packed_indexer_topk(
+            q_indexer_local,
+            k_indexer_seq_major,
+            weights_indexer_local,
+            topk_width,
+            cu_q_topk,
+            cu_k_topk,
+            ratio,
+            q_causal_offsets=q_causal_offsets,
+            scale=indexer_softmax_scale,
+        )
+        topk = topk.masked_fill(
+            torch.arange(l_local, device=topk.device)[:, None] >= cu_q_topk[-2], -1
         )
         return topk, (cu_q_topk, cu_k_topk, q_causal_offsets)
 

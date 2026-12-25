@@ -475,7 +475,18 @@ class TEGroupedMLP(MegatronModule):
             # TE: selects the path inside GroupedLinear.forward, which reads this per-forward.
             self.linear_fc1.use_grouped_tensor = False
             self.linear_fc2.use_grouped_tensor = False
-        if self.config.fp8 or self.config.fp4 or self._use_grouped_tensor:
+        self._needs_expert_padding = (
+            self._use_grouped_tensor
+            or self.config.fp4
+            or (
+                self.config.fp8
+                and not (
+                    getattr(self.linear_fc1, "_selective_fp8_disabled", False)
+                    and getattr(self.linear_fc2, "_selective_fp8_disabled", False)
+                )
+            )
+        )
+        if self._needs_expert_padding:
             assert HAVE_TE, "Quantized or TE grouped-tensor GroupedMLP execution requires TE."
             align_size = (
                 get_align_size_for_quantization(self.config) if self._use_grouped_tensor else None
@@ -956,7 +967,7 @@ class TEGroupedMLP(MegatronModule):
         # the padding needed by the fused grouped-MLP contract. FP8/FP4 require recipe-specific
         # alignment, while the TE operation-fuser grouped-tensor path requires expert segments
         # aligned to TE_GROUPED_GEMM_EXPERT_TOKEN_ALIGNMENT.
-        elif self.config.fp8 or self.config.fp4 or self._use_grouped_tensor:
+        elif self._needs_expert_padding:
             tokens_per_expert = tokens_per_expert.tolist()
             unpadded_tokens_per_expert = tokens_per_expert
             permuted_local_hidden_states, tokens_per_expert = self.quantization_padding(
