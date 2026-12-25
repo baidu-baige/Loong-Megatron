@@ -934,6 +934,16 @@ class GPTModel(LanguageModule, GraphableMegatronModule):
                 reshaped = hidden_states.squeeze(1).unsqueeze(0)
                 hidden_states = inference_context.last_token_logits(reshaped).unsqueeze(1)
 
+        if (
+            labels is not None
+            and not in_inference_mode
+            and self.config.cross_entropy_loss_fusion
+            and self.config.cross_entropy_fusion_impl == "linear"
+        ):
+            return self.compute_output_layer_and_language_model_loss(
+                hidden_states, labels, self.output_layer, output_weight, scale_logits=self._scale_logits
+            )
+
         # Inference consumes logits in fp32: emit them so when the head can, upcast otherwise.
         emit_fp32 = in_inference_mode and self.lm_head_can_emit_fp32
         logits, _ = self.output_layer(
