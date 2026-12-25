@@ -61,6 +61,17 @@ from .optimizer_config import OptimizerConfig
 logger = getLogger(__name__)
 
 
+def load_optimizer_parameter_state(filename, *, use_mmap=False):
+    """Read legacy parameter state, optionally mapping compatible Torch archives."""
+    if use_mmap:
+        try:
+            return torch.load(filename, mmap=True)
+        except RuntimeError as exc:
+            if "mmap can only be used with files saved with" not in str(exc):
+                raise
+    return torch.load(filename)
+
+
 def _zero_grad_group_helper(
     group: List[torch.nn.Parameter], set_to_none: bool, use_decoupled_grad: bool = False
 ):
@@ -2490,7 +2501,7 @@ class ChainedOptimizer(MegatronOptimizer):
         states = []
         for optimizer in self.chained_optimizers:
             if hasattr(optimizer, 'get_parameter_state_dp_zero'):
-                state_dict = optimizer.get_parameter_state_dp_zero()
+                state_dict = optimizer.get_parameter_state_dp_zero(allow_arena_views=True)
 
                 # Save checkpoint economically, only when DP rank = 0, state dict
                 # needs to be saved.
@@ -2516,13 +2527,18 @@ class ChainedOptimizer(MegatronOptimizer):
             )
             return
         states = None
+        use_mmap = any(
+            getattr(optimizer.config, 'optimizer_cpu_offload_contiguous_state', False)
+            for optimizer in self.chained_optimizers
+            if hasattr(optimizer, 'load_parameter_state_from_dp_zero')
+        )
         for idx, optimizer in enumerate(self.chained_optimizers):
             if not hasattr(optimizer, 'load_parameter_state_from_dp_zero'):
                 continue
 
             # Lazy loading checkpoint, state dict is needed only when DP rank = 0.
             if optimizer.data_parallel_group.rank() == 0 and states is None:
-                states = torch.load(filename)
+                states = load_optimizer_parameter_state(filename, use_mmap=use_mmap)
 
             state_dict = states[idx] if states else None
             optimizer.load_parameter_state_from_dp_zero(

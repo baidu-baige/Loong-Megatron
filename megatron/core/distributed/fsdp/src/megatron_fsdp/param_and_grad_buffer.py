@@ -353,12 +353,11 @@ def build_data_parallel_buffer_index(
         if item.numel() < chunk_size_factor:
             fragment_items.append((item_id, item))
         else:
-            item[1:].numel()
             regular_items.append((item_id, item))
 
     # Sort the fragments so that items with larger sizes come first.
     # When filling the remaining space, prioritize placing the larger fragments first.
-    sorted(fragment_items, key=lambda id_item: -id_item[1].numel())
+    fragment_items.sort(key=lambda id_item: -id_item[1].numel())
 
     # For all bucket parameters, add information on the parameter to the item index map,
     # and add the size of the parameter to the bucket.
@@ -403,11 +402,22 @@ def build_data_parallel_buffer_index(
             gap_offset += frag.numel()
             fragment_items.remove(id_frag)
 
+    # A fragment may have a row width that does not divide the shard alignment.
+    # Keep it within one alignment unit so no DP boundary can split a row.
+    slot_used = []
     for frag_id, frag in fragment_items:
-        add_item(frag_id, frag, data_index, item_index_map)
-        data_index += frag.numel()
+        size = frag.numel()
+        for slot, used in enumerate(slot_used):
+            if used + size <= chunk_size_factor:
+                break
+        else:
+            slot = len(slot_used)
+            slot_used.append(0)
+        offset = data_index + slot * chunk_size_factor + slot_used[slot]
+        add_item(frag_id, frag, offset, item_index_map)
+        slot_used[slot] += size
+    data_index += len(slot_used) * chunk_size_factor
 
-    # Bucket index contains information on what tensor items are in this bucket.
     bucket_index = BucketIndex(
         bucket_id=bucket_id,
         global_data_index=0,
@@ -3471,9 +3481,9 @@ class ParamAndGradBuffer:
                             # main gradient norm.
                             "allreduce",
                             "grad_norm_group",
-                            # finalize_model_grads reads this tag from these parameters, which
-                            # replace the module's own ones, to sum the TP-partial gradients of
-                            # TP-replicated parameters such as GatedDeltaNet's out_norm.
+                            # Preserve both TP reductions on the replacement parameters
+                            # inspected by finalize_model_grads.
+                            "average_gradients_across_tp_domain",
                             "sum_gradients_across_tp_domain",
                         ]:
                             if hasattr(orig_param, attr_name):
@@ -5225,7 +5235,8 @@ class AllGatherPipeline:
         else:
             buf = self.buffer.parameter_groups[bucket_id].model_weight_buffer
 
-        buf.free_bucket_storage()
+        if buf is not None:
+            buf.free_bucket_storage()
         self.bucket_status[bucket_key] = BucketStatus.EMPTY
 
     def recycle_unused_buckets(self):
@@ -5270,6 +5281,9 @@ class AllGatherPipeline:
         # Retrieve the buffer associated with the DP-Shard PG
         # that backs the model compute weights.
         wbuf = self.get_fsdp_buffer(bucket_id, bwd)
+        if wbuf is None:
+            self.bucket_status[bucket_key] = BucketStatus.EMPTY
+            return
 
         # Lazy release the unused buckets.
         self.recycle_unused_buckets()

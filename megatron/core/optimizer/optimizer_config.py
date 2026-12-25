@@ -4,7 +4,7 @@ import fnmatch
 import logging
 import math
 from dataclasses import dataclass, field
-from typing import Callable, Optional, Tuple, Union
+from typing import Callable, Literal, Optional, Tuple, Union
 
 import torch
 
@@ -468,6 +468,21 @@ class OptimizerConfig:
     use_torch_optimizer_for_cpu_offload: bool = False
     """If True, use torch.optim.Optimizer for CPU offload."""
 
+    use_deepspeed_cpu_adam: bool = False
+    """Use the optional DeepSpeed CPU AdamW implementation for offloaded parameters."""
+
+    optimizer_state_placeholder_device: Literal["cpu", "cuda"] = "cpu"
+    """Device for temporary optimizer-state tensors allocated during checkpoint load."""
+
+    optimizer_offload_grad_streaming: bool = False
+    """Transfer offloaded optimizer gradients in bounded batches."""
+
+    optimizer_offload_grad_streaming_bucket_mb: int = 4096
+    """Maximum gradient batch size in MiB, except for a single larger parameter."""
+
+    optimizer_cpu_offload_contiguous_state: bool = False
+    """Store fully offloaded Adam masters and moments in contiguous CPU buffers."""
+
     overlap_cpu_optimizer_d2h_h2d: bool = False
     """
     When set to `True`, this flag enables overlapping of the CPU optimizer
@@ -677,10 +692,14 @@ class OptimizerConfig:
     ) -> None:
         """Check settings shared with DDP and checkpointing without modifying them."""
         if self.optimizer_cpu_offload:
-            assert not ddp_config.fp8_param_gather or self.fp8_recipe == "delayed", (
-                "When `--fp8-param-gather` is enabled, the optimizer cpu offload "
-                "must be used in conjunction with `--fp8-recipe delayed`."
-            )
+            if ddp_config.fp8_param_gather and self.fp8_recipe != "delayed":
+                if not self.supports_blockwise_fp8_cpu_offload() or ddp_config.use_megatron_fsdp:
+                    raise ValueError(
+                        "Blockwise FP8 parameter gathering with CPU optimizer offload requires "
+                        "fully offloaded distributed AdamW with FP32 masters outside Megatron-FSDP."
+                    )
+            if ddp_config.fp4_param_gather:
+                raise ValueError("CPU optimizer offload does not support FP4 parameter gathering.")
 
         if self.overlap_param_gather:
             # Explicit LayerWise selection and deprecated dist_* aliases also support overlap.
@@ -760,6 +779,17 @@ class OptimizerConfig:
                 or (self.fp8_recipe is None or self.fp8_recipe == "delayed")
                 or self.optimizer_cpu_offload
             )
+        )
+
+    def supports_blockwise_fp8_cpu_offload(self) -> bool:
+        """Whether this optimizer can own blockwise FP8 master shards on CPU."""
+        return (
+            self.optimizer_cpu_offload
+            and self.use_distributed_optimizer
+            and self.optimizer == "adam"
+            and self.optimizer_offload_fraction == 1.0
+            and self.main_params_dtype in (torch.float32, 'fp32')
+            and self.fp8_recipe == "blockwise"
         )
 
     def finalize_optimizer_config(self) -> None:
