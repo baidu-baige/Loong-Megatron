@@ -96,7 +96,13 @@ def forward_backward_streaming_chunkpipe(
     if getattr(config, "fine_grained_activation_offloading", False):
         _reset_activation_offload(pg_collection)
     cp_size = pg_collection.cp.size()
-    device = next(models[0].parameters()).device
+    parameter = next((param for stage in models for param in stage.parameters()), None)
+    if parameter is not None:
+        device = parameter.device
+    elif torch.cuda.is_available():
+        device = torch.device("cuda", torch.cuda.current_device())
+    else:
+        device = torch.device("cpu")
     hidden_width = _get_pipeline_hidden_size(config)
     sp_size = pg_collection.tp.size() if config.sequence_parallel else 1
     rank, pp_size = group.rank(), group.size()
