@@ -86,6 +86,12 @@ class TransformerConfig(ModelParallelConfig):
     which serves as an additional training objective.
     """
 
+    mtp_loss_scaling_factor_decay_ratio: float = 1.0
+    """Multiply the base weight of each MTP depth by this ratio raised to its zero-based index."""
+
+    mtp_connection_type: Literal["sequential", "parallel"] = "sequential"
+    """Feed each MTP depth from the previous depth or directly from the main stream."""
+
     mtp_ce_loss_weight: float = 1.0
     """Nonnegative weight of the MTP cross-entropy objective."""
 
@@ -2073,10 +2079,16 @@ class TransformerConfig(ModelParallelConfig):
                 raise ValueError(f"rmsnorm_impl='liger' requires {requirement}.")
         self._validate_cp_layouts()
 
-        for name in ("mtp_ce_loss_weight", "mtp_kl_loss_weight"):
+        for name in ("mtp_ce_loss_weight", "mtp_kl_loss_weight", "mtp_loss_scaling_factor_decay_ratio"):
             value = getattr(self, name)
             if not math.isfinite(value) or value < 0:
                 raise ValueError(f"{name} must be finite and nonnegative")
+        if self.mtp_connection_type not in ("sequential", "parallel"):
+            raise ValueError("MTP connection type must be sequential or parallel.")
+        if self.mtp_connection_type == "parallel" and (
+            self.mtp_hsm or self.overlap_moe_expert_parallel_comm
+        ):
+            raise ValueError("Parallel MTP depths cannot use hidden-state mixing or EP overlap.")
         if not math.isfinite(self.mtp_kd_logit_temperature) or self.mtp_kd_logit_temperature <= 0:
             raise ValueError("MTP KD temperature must be finite and positive")
         if self.mtp_kd_loss_scale is not None and (
@@ -4007,6 +4019,8 @@ class TransformerConfig(ModelParallelConfig):
             self.mtp_standalone = self.pipeline_model_parallel_layout.validate_layer_layout(
                 num_layers=self.num_layers, mtp_num_layers=self.mtp_num_layers
             )
+            if self.mtp_connection_type == "parallel" and self.mtp_standalone:
+                raise ValueError("Parallel MTP depths require an integrated MTP stage.")
 
         # Uneven PP
         elif (

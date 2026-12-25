@@ -692,6 +692,7 @@ class GPTModel(LanguageModule, GraphableMegatronModule):
         inference_params: Optional[BaseInferenceContext] = None,
         loss_mask: Optional[Tensor] = None,
         mtp_input_mask: Optional[Tensor] = None,
+        mtp_source_loss_weight: Optional[Tensor] = None,
         padding_mask: Optional[Tensor] = None,
         output_processor: Optional[Callable[..., Any]] = None,
         output_processor_context: Optional[Any] = None,
@@ -705,6 +706,7 @@ class GPTModel(LanguageModule, GraphableMegatronModule):
         Args:
             runtime_gather_output (bool): Gather output at runtime. Default None means
                 `parallel_output` arg in the constructor will be used.
+            mtp_source_loss_weight (Tensor, optional): Per-source token weights for MTP.
             padding_mask (Tensor, optional): Padding mask for MoE routing.
                 Shape [bsz, seq_length]. True = padding (exclude), False = valid (include).
                 Only used for MoE layers to exclude padding tokens from routing computations.
@@ -773,6 +775,7 @@ class GPTModel(LanguageModule, GraphableMegatronModule):
             mtp_in_postprocess=self.mtp_process,
             loss_mask=loss_mask,
             mtp_input_mask=mtp_input_mask,
+            mtp_source_loss_weight=mtp_source_loss_weight,
             decoder_input=decoder_input,
             attention_mask=attention_mask,
             padding_mask=padding_mask,
@@ -809,6 +812,8 @@ class GPTModel(LanguageModule, GraphableMegatronModule):
         inference_context=None,
         output_processor=None,
         output_processor_context=None,
+        *,
+        mtp_source_loss_weight=None,
     ):
         """Postprocesses decoder hidden states to generate logits or compute loss.
 
@@ -884,6 +889,7 @@ class GPTModel(LanguageModule, GraphableMegatronModule):
                     scale_logits_fn=self._scale_logits if self.config.use_mup else None,
                     input_ids=input_ids,
                     mtp_input_mask=mtp_input_mask,
+                    source_loss_weight=mtp_source_loss_weight,
                     metric_avg_group=(
                         getattr(self.pg_collection, 'dp_cp_gtp_remat', None)
                         or self.pg_collection.dp_cp
