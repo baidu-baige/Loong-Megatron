@@ -2894,11 +2894,14 @@ def load_checkpoint(
     pretrained_checkpoint=_UNSET,
     non_persistent_ckpt_type=_UNSET,
     legacy_add_position_embedding: bool = True,
+    on_load_success: Optional[Callable[[str, str], None]] = None,
 ):
     """Load a model checkpoint and return the iteration.
     strict (bool): whether to strictly enforce that the keys in
         :attr:`state_dict` of the checkpoint match the names of
         parameters and buffers in model.
+    on_load_success: Optional observer of the loaded checkpoint path and resolved load
+        directory. Local checkpoints have no shared artifact and are skipped.
     model_sharded_state_dict_modifier: optional callback applied in place to each model
         sharded state dict before loading (torch_dist only), e.g. to remap keys to a
         checkpoint's naming.
@@ -3932,6 +3935,9 @@ def load_checkpoint(
 
     if has_nvidia_modelopt:
         print_distributed_quant_summary(model, msg='After loading checkpoint')
+
+    if on_load_success is not None and ckpt_type != CheckpointType.LOCAL:
+        on_load_success(checkpoint_name, load_dir)
 
     return iteration, num_floating_point_operations_so_far
 
