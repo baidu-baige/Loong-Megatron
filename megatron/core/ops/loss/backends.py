@@ -11,7 +11,7 @@ import torch
 
 from megatron.core.extensions.transformer_engine import te_cross_entropy
 from megatron.core.ops._backends import require
-from megatron.core.ops.loss.cross_entropy import unfused_cross_entropy
+from megatron.core.ops.loss.cross_entropy import unfused_cross_entropy, vocab_parallel_argmax
 from megatron.core.ops.loss.fused_cross_entropy import (
     fused_vocab_parallel_cross_entropy as _fused_ce,
 )
@@ -25,6 +25,18 @@ target owning every reduction over ``tp_group``. Targets may *consume* ``logits`
 them with softmax intermediates or gradients, so a caller that needs them afterwards passes
 a clone.
 """
+
+
+def _linear_cross_entropy(
+    logits, labels, tp_group, batch_invariant_tp_shards=None, *, return_argmax=False
+):
+    # The native kernel may overwrite logits. Read predictions first, including
+    # on the unchunked path used by MTP logit observers.
+    predictions = vocab_parallel_argmax(logits, tp_group) if return_argmax else None
+    ignored = labels == -100
+    loss = _fused_ce(logits, labels.masked_fill(ignored, 0), tp_group, batch_invariant_tp_shards)
+    loss = loss.masked_fill(ignored, 0.0)
+    return (loss, predictions) if return_argmax else loss
 
 
 def select_cross_entropy(
@@ -44,7 +56,9 @@ def select_cross_entropy(
         )
     if not cross_entropy_loss_fusion:
         return unfused_cross_entropy
-    if cross_entropy_fusion_impl in ("native", "linear"):
+    if cross_entropy_fusion_impl == "linear":
+        return _linear_cross_entropy
+    if cross_entropy_fusion_impl == "native":
         return _fused_ce
     if cross_entropy_fusion_impl == "liger":
         # Capturable like native: no host syncs, caching-allocator buffers, NCCL reductions.

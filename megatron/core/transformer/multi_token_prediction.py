@@ -27,6 +27,7 @@ from megatron.core.fp8_utils import get_fp8_context
 from megatron.core.inference.utils import InferenceMode
 from megatron.core.inference_params import InferenceParams
 from megatron.core.models.backends import BackendSpecProvider, get_backend
+from megatron.core.ops.loss.cross_entropy import vocab_parallel_argmax
 from megatron.core.ops.mtp_kl_loss import vocab_parallel_kl_div, vocab_parallel_log_normalizer
 from megatron.core.ops.norm.torch_norm import LayerNormBuilder
 from megatron.core.packed_seq_params import PackedSeqParams, resolve_cp_group, resolve_tp_cp_group
@@ -785,29 +786,8 @@ class MTPLossLoggingHelper:
         MTPLossLoggingHelper.clean_metrics_in_tracker()
 
 
-def _vocab_parallel_argmax(
-    vocab_parallel_logits: Tensor, tp_group: torch.distributed.ProcessGroup, tp_size: int
-) -> Tensor:
-    """Return global argmax ids from logits sharded across the vocab dimension."""
-    vocab_shard_size = vocab_parallel_logits.size(-1)
-    local_max_vals, local_argmax = vocab_parallel_logits.max(dim=-1)  # [s, b], [s, b]
-
-    gathered_max_vals = [torch.empty_like(local_max_vals) for _ in range(tp_size)]
-    gathered_argmax = [torch.empty_like(local_argmax) for _ in range(tp_size)]
-    torch.distributed.all_gather(gathered_max_vals, local_max_vals, group=tp_group)
-    torch.distributed.all_gather(gathered_argmax, local_argmax, group=tp_group)
-
-    stacked_max_vals = torch.stack(gathered_max_vals, dim=0)
-    stacked_argmax = torch.stack(gathered_argmax, dim=0)
-    winning_rank = stacked_max_vals.argmax(dim=0)  # [s, b]
-    winning_local_argmax = torch.gather(stacked_argmax, 0, winning_rank.unsqueeze(0)).squeeze(
-        0
-    )  # [s, b]
-    return winning_rank * vocab_shard_size + winning_local_argmax  # [s, b]
-
-
 def _compute_mtp_acceptance_counts(
-    mtp_logits: Tensor,
+    mtp_logits: Optional[Tensor],
     mtp_labels: Tensor,
     loss_mask: Tensor,
     tp_group: Optional[torch.distributed.ProcessGroup] = None,
@@ -815,8 +795,8 @@ def _compute_mtp_acceptance_counts(
 ) -> tuple[Tensor, Tensor]:
     """Compute MTP acceptance correct/total counts.
 
-    ``preds`` is the argmax of ``mtp_logits`` over the full vocabulary, [s, b], when the loss
-    already found it; otherwise it is computed here.
+    ``preds`` is the argmax over the full vocabulary, [s, b], when the loss already found it;
+    otherwise it is computed from ``mtp_logits`` here.
     """
     with torch.no_grad():
         if (
@@ -828,13 +808,9 @@ def _compute_mtp_acceptance_counts(
                 "tp_group must be provided when computing MTP acceptance counts "
                 "from vocab-sharded logits under tensor model parallelism."
             )
-        tp_size = torch.distributed.get_world_size(group=tp_group) if tp_group is not None else 1
-
         if preds is None:
-            if tp_size > 1:
-                preds = _vocab_parallel_argmax(mtp_logits, tp_group, tp_size)
-            else:
-                preds = torch.argmax(mtp_logits, dim=-1)  # [s, b]
+            assert mtp_logits is not None
+            preds = vocab_parallel_argmax(mtp_logits, tp_group)
 
         labels_match = mtp_labels.transpose(0, 1).contiguous()  # [b, s] => [s, b]
         mask_match = loss_mask.transpose(0, 1).contiguous()  # [b, s] => [s, b]
@@ -1168,6 +1144,7 @@ def process_mtp_loss(
     metric_avg_group: Optional[torch.distributed.ProcessGroup] = None,
     main_hidden_states: Optional[Tensor] = None,
     source_loss_weight: Optional[Union[float, Tensor]] = None,
+    compute_output_layer_and_language_model_loss: Optional[Callable] = None,
 ) -> Tensor:
     """Process Multi-Token Prediction (MTP) loss computation.
 
@@ -1200,6 +1177,8 @@ def process_mtp_loss(
             Defaults to the first chunk of ``hidden_states``.
         source_loss_weight (optional): Precomputed per-source loss weight for ChunkPipe SFT.
             A scalar or token-shaped tensor replaces normalization by the MTP token count.
+        compute_output_layer_and_language_model_loss (optional): Chunked projection and CE
+            for a linear-CE head without distillation or logits observation.
 
     Returns:
         Tensor: Main-model hidden states with the MTP loss attached.
@@ -1234,6 +1213,16 @@ def process_mtp_loss(
     mtp_labels = labels.clone()
     if loss_mask is None:
         loss_mask = torch.ones_like(mtp_labels)
+    # Preserve CE-only behavior for config-like callers predating KD options.
+    ce_enabled = getattr(config, "mtp_ce_loss_weight", 1.0) > 0
+    kd_enabled = is_training and getattr(config, "mtp_kl_loss_weight", 0.0) > 0
+    linear_ce = (
+        ce_enabled
+        and getattr(config, "cross_entropy_loss_fusion", False)
+        and config.cross_entropy_fusion_impl == "linear"
+    )
+    if linear_ce and not kd_enabled:
+        loss_mask = loss_mask.masked_fill(mtp_labels == -100, 0)
     if derived_labels_from_input_ids:
         # input_ids has no real token beyond the sequence window, so the last rolled-in
         # label is fabricated (zeroed). Roll loss_mask in lockstep with the
@@ -1259,9 +1248,6 @@ def process_mtp_loss(
         source_loss_weight = torch.as_tensor(source_loss_weight, device=loss_mask.device)
         if torch.broadcast_shapes(source_loss_weight.shape, loss_mask.shape) != loss_mask.shape:
             raise ValueError("MTP source loss weight must broadcast to the target shape.")
-    # Preserve CE-only behavior for config-like callers predating KD options.
-    ce_enabled = getattr(config, "mtp_ce_loss_weight", 1.0) > 0
-    kd_enabled = is_training and getattr(config, "mtp_kl_loss_weight", 0.0) > 0
     if not ce_enabled and not kd_enabled:
         if is_training:
             # HybridModel can return separate main states. Keep all MTP gradient
@@ -1296,6 +1282,12 @@ def process_mtp_loss(
     # LanguageModule's loss can return the argmax of the logits from its cross entropy, which
     # spares the acceptance metric a pass over them.
     loss_returns_argmax = is_training and _accepts_return_argmax(compute_language_model_loss)
+    observe_mtp_logits = is_observing_tensor("mtp_logits")
+    chunked_ce = (
+        compute_output_layer_and_language_model_loss
+        if linear_ce and not kd_enabled and not observe_mtp_logits
+        else None
+    )
     if mtp_input_mask is not None:
         assert mtp_input_mask.shape == loss_mask.shape, (
             f"mtp_input_mask shape {mtp_input_mask.shape} must match "
@@ -1312,30 +1304,49 @@ def process_mtp_loss(
         ``correct``/``total`` are None when not training. All [s, b, v] allocations for
         one head lives here so ``mtp_loss_early_backward`` can run and release it as a unit.
         """
-        mtp_logits, _ = output_layer(head_hidden, weight=output_weight, runtime_gather_output=False)
-        if scale_logits_fn is not None:
-            mtp_logits = scale_logits_fn(mtp_logits)
-        if is_observing_tensor("mtp_logits"):
-            observe_tensor(
-                output_layer,
-                f"mtp_logits.{mtp_layer_number}",
-                "mtp_logits",
-                mtp_logits,
-                tp_shard_dim=-1,
-                sequence_dim=0,
-                batch_dim=1,
-            )
-        mtp_preds = None
+        mtp_logits = mtp_preds = None
         ce_loss = kd_loss = None
-        if ce_enabled:
-            # Native CE may overwrite its input; KD backward needs the original logits.
-            ce_logits = mtp_logits.clone() if kd_enabled else mtp_logits
-            if loss_returns_argmax:
-                ce_loss, mtp_preds = compute_language_model_loss(
-                    head_labels, ce_logits, return_argmax=True
-                )
+        if chunked_ce is not None:
+            result = chunked_ce(
+                head_hidden,
+                head_labels,
+                output_layer,
+                output_weight,
+                scale_logits=scale_logits_fn,
+                return_argmax=is_training,
+            )
+            if is_training:
+                ce_loss, mtp_preds = result
             else:
-                ce_loss = compute_language_model_loss(head_labels, ce_logits)
+                ce_loss = result
+        else:
+            mtp_logits, _ = output_layer(
+                head_hidden, weight=output_weight, runtime_gather_output=False
+            )
+            if scale_logits_fn is not None:
+                mtp_logits = scale_logits_fn(mtp_logits)
+            if observe_mtp_logits:
+                observe_tensor(
+                    output_layer,
+                    f"mtp_logits.{mtp_layer_number}",
+                    "mtp_logits",
+                    mtp_logits,
+                    tp_shard_dim=-1,
+                    sequence_dim=0,
+                    batch_dim=1,
+                )
+            if ce_enabled:
+                # Native CE may overwrite its input; KD backward needs the original logits.
+                ce_logits = mtp_logits.clone() if kd_enabled else mtp_logits
+                if loss_returns_argmax:
+                    ce_loss, mtp_preds = compute_language_model_loss(
+                        head_labels, ce_logits, return_argmax=True
+                    )
+                else:
+                    if is_training and linear_ce and not kd_enabled:
+                        mtp_preds = vocab_parallel_argmax(mtp_logits, tp_group)
+                    ce_loss = compute_language_model_loss(head_labels, ce_logits)
+        if ce_loss is not None:
             ce_loss = layer_loss_mask * ce_loss
         if kd_enabled:
             kd_loss = (

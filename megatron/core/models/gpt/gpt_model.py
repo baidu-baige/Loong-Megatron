@@ -1084,6 +1084,9 @@ class GPTModel(LanguageModule, GraphableMegatronModule):
                         getattr(self.pg_collection, 'dp_cp_gtp_remat', None)
                         or self.pg_collection.dp_cp
                     ),
+                    compute_output_layer_and_language_model_loss=(
+                        self.compute_output_layer_and_language_model_loss
+                    ),
                 )
         sequence_parallel_override = False
 

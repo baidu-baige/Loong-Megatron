@@ -24,7 +24,7 @@ from megatron.core.pipeline_parallel.fine_grained_activation_offload import (
 )
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.quantization.utils import get_quant_config_or_none
-from megatron.core.tensor_observation import observe_tensor
+from megatron.core.tensor_observation import is_observing_tensor, observe_tensor
 from megatron.core.tensor_parallel import gather_from_sequence_parallel_region
 from megatron.core.transformer import TransformerConfig
 from megatron.core.transformer.enums import InferenceCudaGraphScope, ModelType
@@ -1024,6 +1024,9 @@ class HybridModel(LanguageModule, GraphableMegatronModule):
                         or self.pg_collection.dp_cp
                     ),
                     main_hidden_states=hidden_states,
+                    compute_output_layer_and_language_model_loss=(
+                        self.compute_output_layer_and_language_model_loss
+                    ),
                 )
         # Give callers a post-decoder hook before the default output projection and loss path.
         if output_processor is not None:
@@ -1045,6 +1048,21 @@ class HybridModel(LanguageModule, GraphableMegatronModule):
                 scale_logits=self._scale_logits,
                 config=self.config,
             )
+        if (
+            labels is not None
+            and not in_inference_mode
+            and self.config.cross_entropy_loss_fusion
+            and self.config.cross_entropy_fusion_impl == "linear"
+            and not is_observing_tensor("output_logits")
+        ):
+            return self.compute_output_layer_and_language_model_loss(
+                hidden_states,
+                labels,
+                self.output_layer,
+                output_weight,
+                scale_logits=self._scale_logits,
+            )
+
         sequence_parallel_override = False
         if (
             in_inference_mode

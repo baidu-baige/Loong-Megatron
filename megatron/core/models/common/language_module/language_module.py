@@ -248,8 +248,9 @@ class LanguageModule(MegatronModule):
         *,
         runtime_gather_output=None,
         scale_logits=None,
+        return_argmax=False,
     ):
-        """Project token chunks and compute vocab-parallel CE with bounded logits storage."""
+        """Project token chunks and compute CE and optional predictions with bounded logits storage."""
         linear_loss = (
             self.config.cross_entropy_loss_fusion
             and self.config.cross_entropy_fusion_impl == "linear"
@@ -292,6 +293,8 @@ class LanguageModule(MegatronModule):
                 )
             if scale_logits is not None:
                 logits = scale_logits(logits)
+            if return_argmax:
+                return self.compute_language_model_loss(targets, logits, return_argmax=True)
             return self.compute_language_model_loss(targets, logits)
 
         if not linear_loss:
@@ -312,17 +315,26 @@ class LanguageModule(MegatronModule):
         token_limit = 256 if hidden_states.dtype == torch.bfloat16 else 512
         rows_per_chunk = max(1, token_limit // (sp_size * batch))
         losses = []
+        predictions = []
         for start in range(0, local_seq, rows_per_chunk):
             end = min(start + rows_per_chunk, local_seq)
             targets = labels_by_rank[:, :, start:end].reshape(batch, -1)
             inputs = hidden_states[start:end]
             pad_rows = rows_per_chunk - inputs.size(0) if start and inputs.dtype == torch.bfloat16 else 0
             if torch.is_grad_enabled():
-                loss = checkpoint(project_and_loss, inputs, targets, pad_rows, use_reentrant=False)
+                result = checkpoint(project_and_loss, inputs, targets, pad_rows, use_reentrant=False)
             else:
-                loss = project_and_loss(inputs, targets, pad_rows)
+                result = project_and_loss(inputs, targets, pad_rows)
+            if return_argmax:
+                loss, argmax = result
+                predictions.append(argmax.reshape(sp_size, end - start, batch))
+            else:
+                loss = result
             losses.append(loss.reshape(batch, sp_size, end - start))
-        return torch.cat(losses, dim=-1).reshape_as(labels)
+        loss = torch.cat(losses, dim=-1).reshape_as(labels)
+        if return_argmax:
+            return loss, torch.cat(predictions, dim=1).flatten(0, 1)
+        return loss
 
     def setup_embeddings_and_output_layer(self) -> None:
         """Sets up embedding layer in first stage and output layer in last stage.
