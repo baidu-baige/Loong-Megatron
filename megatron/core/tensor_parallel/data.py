@@ -28,7 +28,10 @@ def _build_key_size_numel_dictionaries(keys, data, tp_group=None):
     if tp_group.rank() == 0:
         offset = 0
         for key in keys:
-            assert data[key].dim() < max_dim, 'you should increase MAX_DATA_DIM'
+            if data[key].dim() >= max_dim:
+                # Broadcast the failure in the existing header so peers don't hang.
+                sizes[offset] = -1
+                break
             size = data[key].size()
             for i, s in enumerate(size):
                 sizes[i + offset] = s
@@ -46,6 +49,8 @@ def _build_key_size_numel_dictionaries(keys, data, tp_group=None):
     total_numel = 0
     offset = 0
     for key in keys:
+        if sizes_cpu[offset] < 0:
+            raise ValueError(f"{key} exceeds the limit of {max_dim - 1} dimensions")
         i = 0
         size = []
         numel = 1
