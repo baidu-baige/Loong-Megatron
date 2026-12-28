@@ -468,7 +468,7 @@ class OptimizerConfig:
     use_torch_optimizer_for_cpu_offload: bool = False
     """If True, use torch.optim.Optimizer for CPU offload."""
 
-    use_deepspeed_cpu_adam: bool = False
+    use_deepspeed_cpu_adam: bool = True
     """Use the optional DeepSpeed CPU AdamW implementation for offloaded parameters."""
 
     optimizer_state_placeholder_device: Literal["cpu", "cuda"] = "cpu"

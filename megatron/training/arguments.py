@@ -1236,7 +1236,12 @@ def validate_args(args, defaults={}):
         assert args.fp16 or args.bf16, \
             'residual connection in fp32 only supported when using fp16 or bf16.'
 
-    if args.num_experts is not None and args.moe_grouped_gemm and args.transformer_impl != "local":
+    if (
+        not args.preprocess_data_on_cpu
+        and args.num_experts is not None
+        and args.moe_grouped_gemm
+        and args.transformer_impl != "local"
+    ):
         dc = torch.cuda.get_device_capability()
         assert dc[0] >= 8, "Unsupported compute capability for GroupedGEMM kernels."
 
@@ -2836,7 +2841,7 @@ def _add_training_args(parser):
     group.add_argument('--use-torch-optimizer-for-cpu-offload', action='store_true',
                        help="Use torch.optim.Optimizer instead of Megatron's optimizer in optimizer cpu offload mode.")
     group.add_argument('--use-deepspeed-cpu-adam', action=argparse.BooleanOptionalAction,
-                       default=False, help="Use DeepSpeed AdamW for CPU optimizer offload.")
+                       default=True, help="Use DeepSpeed AdamW for CPU offload when available.")
     group.add_argument('--optimizer-state-placeholder-device', choices=['cpu', 'cuda'],
                        default='cpu', help="Device for temporary optimizer state during load.")
     group.add_argument('--optimizer-offload-grad-streaming', action='store_true',
