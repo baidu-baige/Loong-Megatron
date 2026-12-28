@@ -56,19 +56,12 @@ from ..transformer.module import param_is_not_shared
 from ..utils import get_data_parallel_group_if_dtensor, to_local_if_dtensor
 
 
-_legacy_scalar_grad_norm = False
-
-
-def set_legacy_scalar_grad_norm(enabled: bool) -> None:
-    """Select the Python-float root used by the legacy SFT baselines."""
-    global _legacy_scalar_grad_norm
-    _legacy_scalar_grad_norm = bool(enabled)
-
-
 def get_grad_norm_fp32(
     grads_for_norm: Union[List[torch.Tensor], torch.Tensor],
     norm_type: Union[int, float] = 2,
     grad_stats_parallel_group: Optional[torch.distributed.ProcessGroup] = None,
+    *,
+    legacy_scalar_grad_norm: bool = False,
 ) -> Union[float, torch.Tensor]:
     """Calculate the p-norm of gradients in FP32 precision.
 
@@ -85,6 +78,7 @@ def get_grad_norm_fp32(
             'inf' for infinity norm. Defaults to 2.
         grad_stats_parallel_group (ProcessGroup, optional): The process group
             used for reducing gradient statistics (e.g., norms and zero counts).
+        legacy_scalar_grad_norm: Use the legacy Python scalar root for finite norms.
 
     Returns:
         The total norm as a Python float or a single-element device tensor.
@@ -145,7 +139,7 @@ def get_grad_norm_fp32(
         torch.distributed.all_reduce(
             total_norm, op=torch.distributed.ReduceOp.SUM, group=grad_stats_parallel_group
         )
-        if multi_tensor_scale_tensor_impl is not None and not _legacy_scalar_grad_norm:
+        if multi_tensor_scale_tensor_impl is not None and not legacy_scalar_grad_norm:
             total_norm = total_norm.pow(1.0 / norm_type)
         else:
             total_norm = total_norm.item() ** (1.0 / norm_type)

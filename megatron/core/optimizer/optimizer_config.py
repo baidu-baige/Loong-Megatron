@@ -504,6 +504,9 @@ class OptimizerConfig:
     clip_grad: float = 1.0
     """Gradient clipping based on global L2 norm."""
 
+    legacy_scalar_grad_norm: bool = False
+    """Take the final norm root as a Python scalar to reproduce legacy rounding."""
+
     grad_norm_skip_threshold: float = float('inf')
     """Skip gradient update if the gradient norm exceeds this threshold.
 
