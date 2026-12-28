@@ -3055,7 +3055,7 @@ class TransformerConfig(ModelParallelConfig):
                 self.fp8_param or self.fp4 or self.moe_latent_size
                 or self.moe_megakernel_backend
                 or self.moe_virtual_expert_load_balance or self.cuda_graph_impl != "none"
-                or self.overlap_moe_expert_parallel_comm or self.delay_wgrad_compute
+                or self.delay_wgrad_compute
                 or self.moe_expert_rank_capacity_factor is not None
                 or self.moe_use_grouped_tensor or self.moe_single_grouped_weight
                 or self.moe_paged_stash
@@ -3073,7 +3073,7 @@ class TransformerConfig(ModelParallelConfig):
             if self.moe_echo_expert_dispatch_overlap and (
                 self.recompute_granularity == "selective" and "moe_act" in self.recompute_modules
                 or self.fine_grained_activation_offloading
-                and {"expert_fc1", "moe_act", "dispatched_input"}.intersection(self.offload_modules)
+                and {"expert_fc1", "moe_act"}.intersection(self.offload_modules)
             ):
                 raise ValueError("ECHO weight overlap cannot offload or replay expert compute activations.")
 
@@ -3539,6 +3539,8 @@ class TransformerConfig(ModelParallelConfig):
                 if overlap_regions and self.cuda_graph_impl != "none":
                     raise ValueError("A2A recompute regions require eager execution.")
                 offloaded = set(self.offload_modules or [])
+                if "a2a_overlap_post_attn" in modules and self.moe_enable_echo:
+                    raise ValueError("Post-attention replay cannot include ECHO rerouting.")
                 if "a2a_overlap_post_attn" in modules and (
                     self.moe_paged_stash
                     or self.moe_ncclep_zero_copy

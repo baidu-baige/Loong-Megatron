@@ -375,21 +375,14 @@ def prepare_echo(layer, routes):
     return counts, plan, before, after
 
 
-def run_echo(
-    layer, probs, routes, dispatch, resident_compute, combine, *, prepared, recompute_experts=False
-):
-    """Route resident and cloned experts in one token exchange, with separate weights."""
+def reroute_echo(layer, probs, routes, prepared):
+    """Expand resident routes to the native dispatcher's resident and clone slots."""
     config = layer.config
     group = layer.ep_group
-    rank, ranks = group.rank(), group.size()
+    ranks = group.size()
     source = layer.token_dispatcher.tp_ep_group.rank()
     local_experts = layer.num_local_experts
     replica_slots, local_slots = echo_expert_slots(config, local_experts, ranks)
-    templates = _expert_parameters(layer.experts, 0, config.add_bias_linear)
-    use_hybridep = config.moe_echo_expert_dispatcher_type == "hybridep"
-    if use_hybridep and any(weight.dtype != torch.bfloat16 for weight in templates):
-        raise ValueError("ECHO HybridEP weight dispatch requires BF16 experts.")
-    wide_grad = layer.training and templates[0].dtype == torch.bfloat16
     stride = local_experts + replica_slots + local_slots
     counts, original_plan, _, _ = prepared
     plan = original_plan.copy()
@@ -402,13 +395,12 @@ def run_echo(
     routed[:, :, :local_experts] = routes.reshape(num_tokens, ranks, local_experts)
     scores[:, :, :local_experts] = probs.reshape(num_tokens, ranks, local_experts)
     if not plan:
-        inputs, tokens_per_expert, weights = dispatch(scores.flatten(1), routed.flatten(1))
-        home_counts = tokens_per_expert[:local_experts]
-        home_tokens = int(sum(home_counts))
-        output = resident_compute(inputs[:home_tokens], home_counts, weights[:home_tokens])
-        return combine(F.pad(output, (0, 0, 0, inputs.shape[0] - output.shape[0])))
+        return scores.flatten(1), routed.flatten(1), plan, []
 
-    if wide_grad and local_slots:
+    if (
+        local_slots
+        and _expert_parameters(layer.experts, 0, config.add_bias_linear)[0].dtype == torch.bfloat16
+    ):
         # Route the remaining half of a moved resident through an extra local
         # slot. Both halves then join in FP32 before casting the owner's dW.
         remaining = counts.sum(dim=0).tolist()
@@ -451,8 +443,15 @@ def run_echo(
     routed[:, :, :local_experts] = resident_routes.reshape(num_tokens, ranks, local_experts)
     scores = scores.masked_fill(~routed, 0)
 
-    param_sizes = [param.numel() for param in templates]
-    weight_size = sum(param_sizes)
+    return scores.flatten(1), routed.flatten(1), plan, placements
+
+
+def _pack_echo_weights(layer, plan, templates):
+    config = layer.config
+    rank, ranks = layer.ep_group.rank(), layer.ep_group.size()
+    local_experts = layer.num_local_experts
+    wide_grad = layer.training and templates[0].dtype == torch.bfloat16
+    weight_size = sum(param.numel() for param in templates)
     weight_send, weight_recv = [0] * ranks, [0] * ranks
     outgoing_weights = [[] for _ in range(ranks)]
     accumulators = {}
@@ -483,12 +482,34 @@ def run_echo(
     if torch.is_grad_enabled():
         if not packed_weights.requires_grad:
             packed_weights.requires_grad_()
-    if use_hybridep and config.moe_echo_expert_dispatch_overlap:
-        # The packed weight's autograd predecessors (including fused main_grad
-        # accumulation) wait for its token-dispatch branch as well as its
-        # replica branch. The owner DDP hook sees a complete gradient.
-        scores = scores + packed_weights[:0].sum().to(scores.dtype)
-    inputs, tokens_per_expert, dispatch_probs = dispatch(scores.flatten(1), routed.flatten(1))
+    return packed_weights, weight_send, weight_recv
+
+
+def compute_echo_experts(
+    layer, inputs, tokens_per_expert, dispatch_probs, plan, placements, resident_compute,
+    *, packed=None, recompute_replica=False,
+):
+    """Run resident and clone experts on native-dispatch output."""
+    config = layer.config
+    group = layer.ep_group
+    rank, ranks = group.rank(), group.size()
+    local_experts = layer.num_local_experts
+    if not plan:
+        home_counts = tokens_per_expert[:local_experts]
+        home_tokens = int(sum(home_counts))
+        output = resident_compute(inputs[:home_tokens], home_counts, dispatch_probs[:home_tokens])
+        return F.pad(output, (0, 0, 0, inputs.shape[0] - output.shape[0]))
+
+    templates = _expert_parameters(layer.experts, 0, config.add_bias_linear)
+    use_hybridep = config.moe_echo_expert_dispatcher_type == "hybridep"
+    if use_hybridep and any(weight.dtype != torch.bfloat16 for weight in templates):
+        raise ValueError("ECHO HybridEP weight dispatch requires BF16 experts.")
+    wide_grad = layer.training and templates[0].dtype == torch.bfloat16
+    param_sizes = [param.numel() for param in templates]
+    weight_size = sum(param_sizes)
+    if packed is None:
+        packed = _pack_echo_weights(layer, plan, templates)
+    packed_weights, weight_send, weight_recv = packed
     # Some ranks have no replicas and others have no resident tokens. Make the
     # weight-return collective precede both token dispatch gradients everywhere.
     dependency = inputs[:0].sum() + dispatch_probs[:0].sum()
@@ -590,7 +611,7 @@ def run_echo(
     real_rows = sum(counts_by_slot)
     replica_inputs = inputs[home_tokens:real_rows]
     replica_probs = dispatch_probs[home_tokens:real_rows]
-    if recompute_experts:
+    if recompute_replica:
         from megatron.core.transformer.utils import precision_aware_checkpoint
 
         replica_output = precision_aware_checkpoint(
@@ -601,4 +622,28 @@ def run_echo(
     # Every EP rank must join the weight gradient exchange, even when none of
     # its local clone slots received tokens.
     output = torch.cat((resident_output, replica_output)) + cloned_weights[:0].sum().to(inputs.dtype)
-    return combine(F.pad(output, (0, 0, 0, inputs.shape[0] - output.shape[0])))
+    return F.pad(output, (0, 0, 0, inputs.shape[0] - output.shape[0]))
+
+
+def run_echo(
+    layer, probs, routes, dispatch, resident_compute, combine, *, prepared, recompute_experts=False
+):
+    """Route resident and cloned experts in one token exchange, with separate weights."""
+    scores, routing_map, plan, placements = reroute_echo(layer, probs, routes, prepared)
+    packed = None
+    if (
+        plan
+        and layer.config.moe_echo_expert_dispatcher_type == "hybridep"
+        and layer.config.moe_echo_expert_dispatch_overlap
+    ):
+        # Eager autograd must finish the token-dispatch branch before the owner weight
+        # accumulation is ready. The fine-grained schedule orders its nodes explicitly.
+        templates = _expert_parameters(layer.experts, 0, layer.config.add_bias_linear)
+        packed = _pack_echo_weights(layer, plan, templates)
+        scores = scores + packed[0][:0].sum().to(scores.dtype)
+    inputs, counts, scores = dispatch(scores, routing_map)
+    output = compute_echo_experts(
+        layer, inputs, counts, scores, plan, placements, resident_compute,
+        packed=packed, recompute_replica=recompute_experts,
+    )
+    return combine(output)
