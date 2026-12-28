@@ -89,6 +89,7 @@ class DecoderChunk:
     rotary_length: Optional[int] = None
     sequence_length: Optional[int] = None
     replaying: bool = False
+    forward_complete: bool = False
     document_offsets: Optional[list[int]] = None
     checkpointed: bool = False
     full_decoder_replay: bool = False
@@ -647,9 +648,10 @@ def _slice_packed_replay_kwargs(replay_kwargs, start, end, sequence_length):
             sliced[name] = tuple(slice_rotary(item) for item in value)
         elif torch.is_tensor(value):
             sliced[name] = slice_rotary(value)
-    mask = sliced.get("padding_mask")
-    if torch.is_tensor(mask) and mask.shape[-1] == sequence_length:
-        sliced["padding_mask"] = mask[..., start:end]
+    for name in ("padding_mask", "input_ids"):
+        value = sliced.get(name)
+        if torch.is_tensor(value) and value.shape[-1] == sequence_length:
+            sliced[name] = value[..., start:end]
     mask = sliced.get("attention_mask")
     if torch.is_tensor(mask):
         if mask.ndim >= 2 and mask.shape[-2:] == (sequence_length, sequence_length):
@@ -914,6 +916,7 @@ def forward_chunked_decoder(decoder, config, *, hidden_states, **kwargs):
     )
     attention_mask = kwargs.pop("attention_mask", None)
     padding_mask = kwargs.pop("padding_mask", None)
+    input_ids = kwargs.pop("input_ids", None)
     rotary_pos_emb = kwargs.pop("rotary_pos_emb", None)
     packed_seq_params = kwargs.pop("packed_seq_params", None)
     if sp_size > 1:
@@ -948,6 +951,8 @@ def forward_chunked_decoder(decoder, config, *, hidden_states, **kwargs):
             hidden_states = _gather_zigzag(hidden_states, cp_group)
         if rotary_pos_emb is not None:
             rotary_pos_emb = _gather_zigzag(rotary_pos_emb, cp_group)
+        if input_ids is not None:
+            input_ids = _gather_zigzag(input_ids.T, cp_group).T
         if padding_mask is not None:
             padding_mask = _gather_zigzag(padding_mask.T, cp_group).T
         if attention_mask is not None and attention_mask.size(-2) != sequence_length:
@@ -1000,6 +1005,9 @@ def forward_chunked_decoder(decoder, config, *, hidden_states, **kwargs):
     outputs = []
     chunk_inputs = []
     start = 0
+    requires_kv = getattr(decoder, "chunkpipe_requires_kv", True) and len(
+        getattr(decoder, "layers", (None,))
+    ) > 0
     for index, size in enumerate(sizes):
         end = start + size
         rows = slice(start, end)
@@ -1014,10 +1022,21 @@ def forward_chunked_decoder(decoder, config, *, hidden_states, **kwargs):
             padding = padding.chunk(sp_size, dim=1)[tp_group.rank()].contiguous()
         rotary = rotary_pos_emb[rows] if rotary_pos_emb is not None else None
 
-        def run_chunk(hidden, state=state, mask=mask, padding=padding, rotary=rotary):
+        chunk_kwargs = kwargs
+        if input_ids is not None:
+            # Hash-routed experts consume the same local rows as their activations.
+            ids = input_ids[:, rows]
+            if sp_size > 1:
+                ids = ids.chunk(sp_size, dim=1)[tp_group.rank()]
+            chunk_kwargs = dict(kwargs, input_ids=ids.contiguous())
+
+        def run_chunk(
+            hidden, state=state, mask=mask, padding=padding, rotary=rotary, chunk_kwargs=chunk_kwargs
+        ):
             # The first call publishes this chunk's graph; checkpoint replay works on
             # the same prefix without mutating the graph used by later chunks.
-            replay = bool(state.kv)
+            # An MLP-only virtual stage publishes no KV cache.
+            replay = state.forward_complete
             current = (
                 DecoderChunk(
                     state.start, state.end, state.prefix, defaultdict(list), replaying=True,
@@ -1033,7 +1052,7 @@ def forward_chunked_decoder(decoder, config, *, hidden_states, **kwargs):
                     attention_mask=mask,
                     padding_mask=padding,
                     rotary_pos_emb=rotary,
-                    **kwargs,
+                    **chunk_kwargs,
                 )
             finally:
                 _current_chunk.reset(token)
@@ -1054,7 +1073,8 @@ def forward_chunked_decoder(decoder, config, *, hidden_states, **kwargs):
             output = checkpoint(run_chunk, inputs, use_reentrant=False)
         else:
             output = run_chunk(inputs)
-        if not state.kv and len(getattr(decoder, "layers", (None,))) != 0:
+        state.forward_complete = True
+        if not state.kv and requires_kv:
             raise ValueError("ChunkPipe requires a decoder that publishes attention or recurrent state.")
         if send is not None and not recompute_gradients:
             send(output)

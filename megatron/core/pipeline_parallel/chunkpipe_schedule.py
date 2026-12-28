@@ -72,9 +72,9 @@ def forward_backward_streaming_chunkpipe(
         try:
             supported = get_attr_wrapped_model(stage, "supports_streaming_chunkpipe")
         except RuntimeError as error:
-            raise ValueError("Streaming ChunkPipe requires native GPT at each virtual stage.") from error
+            raise ValueError("Streaming ChunkPipe requires a chunk-aware decoder at each virtual stage.") from error
         if not supported:
-            raise ValueError("Streaming ChunkPipe requires native GPT at each virtual stage.")
+            raise ValueError("Streaming ChunkPipe requires a chunk-aware decoder at each virtual stage.")
     if (
         config.defer_embedding_wgrad_compute
         or config.gtp_weight_remat_size > 1
@@ -215,7 +215,7 @@ def forward_backward_streaming_chunkpipe(
                 if (not last and tuple(sent) != sizes) or (
                     not first and tuple(part.shape[0] for part in inputs) != sizes
                 ):
-                    raise ValueError("Streaming ChunkPipe requires the native chunked GPT decoder.")
+                    raise ValueError("Streaming ChunkPipe requires all decoder chunks in schedule order.")
                 if last:
                     total_tokens += num_tokens
                 graph.append((first, last, inputs, output))
