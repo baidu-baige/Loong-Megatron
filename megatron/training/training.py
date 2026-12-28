@@ -1346,6 +1346,15 @@ def _get_train_full_dataset_sample_count(args, dataset_provider):
     return int(total_num_samples)
 
 
+def _dataset_provider_for_vp_stage(provider, vp_stage):
+    """Bind a virtual stage while preserving the provider's rank participation."""
+    if "vp_stage" not in inspect.signature(provider).parameters:
+        raise ValueError("Virtual pipeline dataset providers must accept vp_stage.")
+    stage_provider = functools.partial(provider, vp_stage=vp_stage)
+    stage_provider.is_distributed = getattr(provider, "is_distributed", False)
+    return stage_provider
+
+
 def pretrain(
     cfg_container: PretrainConfigContainer,
     train_valid_test_dataset_provider,
@@ -1476,6 +1485,19 @@ def pretrain(
         seed_ep_group=getattr(pg_collection, "ep", None),
         seed_etp_group=getattr(pg_collection, "expt_tp", None),
     )
+
+    if cfg_container.dist.preprocess_data_on_cpu:
+        # Build dataset indices with the training rank layout, without starting
+        # data workers, CUDA warmup, or model and optimizer initialization.
+        if train_valid_test_dataset_provider is None:
+            raise ValueError("CPU preprocessing requires a dataset provider.")
+        vp_size = cfg_container.model.transformer.virtual_pipeline_model_parallel_size
+        for vp_stage in range(vp_size or 1):
+            provider = train_valid_test_dataset_provider
+            if vp_size is not None:
+                provider = _dataset_provider_for_vp_stage(provider, vp_stage)
+            build_train_valid_test_data_loaders(provider)
+        return
 
     timestamp_after_initialize_megatron = time.time()
 
@@ -1801,15 +1823,8 @@ def pretrain(
                 valid_data_iterator = []
                 test_data_iterator = []
                 for vp_stage in range(len(model)):
-                    dataset_provider_parameters = inspect.signature(train_valid_test_dataset_provider).parameters
-                    assert "vp_stage" in dataset_provider_parameters, \
-                        "vp_stage must be a kwarg in train_valid_test_dataset_provider when using virtual pipeline parallelism"
-                    vp_stage_train_valid_test_dataset_provider = \
-                        functools.partial(train_valid_test_dataset_provider, vp_stage=vp_stage)
-                    if getattr(train_valid_test_dataset_provider, 'is_distributed', False):
-                        vp_stage_train_valid_test_dataset_provider.is_distributed = True
                     iterators = build_train_valid_test_data_iterators(
-                        vp_stage_train_valid_test_dataset_provider,
+                        _dataset_provider_for_vp_stage(train_valid_test_dataset_provider, vp_stage),
                         build_train_dataloader=build_train,
                     )
                     train_data_iterator.append(iterators[0])
