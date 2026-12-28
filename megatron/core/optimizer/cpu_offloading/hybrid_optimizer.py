@@ -359,6 +359,16 @@ class HybridDeviceOptimizer(torch.optim.Optimizer):
 
         self._register_param_copy_back_gpu_hook()
 
+    @staticmethod
+    def _cpu_optimizer_step(optimizer, step):
+        # DeepSpeed stores an integer, while torch Adam(W) requires a scalar
+        # tensor even when a resumed job switches CPU optimizer implementations.
+        if type(optimizer).__name__ == "DeepSpeedCPUAdam":
+            return int(step)
+        if isinstance(optimizer, (torch.optim.Adam, torch.optim.AdamW)):
+            return torch.as_tensor(step, dtype=torch.float32, device="cpu")
+        return step.cpu() if isinstance(step, torch.Tensor) else step
+
     @torch.no_grad()
     def _bind_contiguous_cpu_state(self):
         if not self._cpu_state_arenas:
@@ -370,12 +380,7 @@ class HybridDeviceOptimizer(torch.optim.Optimizer):
                     else optimizer.state.get(param, {})
                 )
                 if self._dp_zero_layout is not None:
-                    deep_speed = type(optimizer).__name__ == "DeepSpeedCPUAdam"
-                    step = state.get("step", 0)
-                    if deep_speed:
-                        state["step"] = int(step)
-                    elif not isinstance(step, torch.Tensor):
-                        state["step"] = torch.tensor(float(step), dtype=torch.float32)
+                    state["step"] = self._cpu_optimizer_step(optimizer, state.get("step", 0))
                 for key in ("exp_avg", "exp_avg_sq"):
                     moment = state.get(key)
                     if moment is None and self._dp_zero_layout is None:
@@ -585,14 +590,13 @@ class HybridDeviceOptimizer(torch.optim.Optimizer):
         for optimizer in self.sub_optimizers:
             for param, state in optimizer.state.items():
                 for k, v in state.items():
-                    if k == "step" and type(optimizer).__name__ == "DeepSpeedCPUAdam":
-                        self.state[self.inner_param_to_orig_param[param]][k] = state[k] = int(v)
-                        continue
-                    if not isinstance(v, torch.Tensor):
-                        continue
                     orig_param = self.inner_param_to_orig_param.get(param, param)
+                    if k == "step" and optimizer is not self.gpu_optimizer:
+                        v = self._cpu_optimizer_step(optimizer, v)
+                    elif not isinstance(v, torch.Tensor):
+                        continue
                     # Both owners may use the same Torch optimizer class.
-                    if optimizer is not self.gpu_optimizer:
+                    elif optimizer is not self.gpu_optimizer:
                         if k in ("exp_avg", "exp_avg_sq") and v.is_floating_point():
                             v = v.to(device="cpu", dtype=param.dtype)
                         else:

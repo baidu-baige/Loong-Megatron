@@ -2835,7 +2835,7 @@ def _add_training_args(parser):
     group.add_argument('--use-torch-optimizer-for-cpu-offload', action='store_true',
                        help="Use torch.optim.Optimizer instead of Megatron's optimizer in optimizer cpu offload mode.")
     group.add_argument('--use-deepspeed-cpu-adam', action=argparse.BooleanOptionalAction,
-                       default=False, help="Use DeepSpeed AdamW for CPU optimizer offload.")
+                       default=True, help="Use DeepSpeed AdamW for CPU offload when available.")
     group.add_argument('--optimizer-state-placeholder-device', choices=['cpu', 'cuda'],
                        default='cpu', help="Device for temporary optimizer state during load.")
     group.add_argument('--optimizer-offload-grad-streaming', action='store_true',
