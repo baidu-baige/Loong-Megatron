@@ -119,7 +119,8 @@ def initialize_megatron(
     # set logging level
     setup_logging()
 
-    if training and cfg.checkpoint.async_save and cfg.checkpoint.use_persistent_ckpt_worker:
+    training_services = training and not cfg.dist.preprocess_data_on_cpu
+    if training_services and cfg.checkpoint.async_save and cfg.checkpoint.use_persistent_ckpt_worker:
         init_persistent_async_worker(args.rank, 'forkserver')
 
     # init rerun state
@@ -131,7 +132,7 @@ def initialize_megatron(
             tensor_parallel.get_cuda_rng_tracker().set_states(state_dict['rng_tracker_states'])
 
     args = get_args()
-    if training:
+    if training_services:
         initialize_rerun_state_machine(
             state_save_func=state_save_func,
             state_restore_func=state_restore_func,
@@ -143,7 +144,7 @@ def initialize_megatron(
             result_rejected_tracker_filename=cfg.rerun_state_machine.result_rejected_tracker_filename,
         )
 
-    if model_config.batch_invariant_mode:
+    if model_config.batch_invariant_mode and not cfg.dist.preprocess_data_on_cpu:
         backend = model_config.batch_invariant_backend
         collective = model_config.batch_invariant_collective
         print_rank_0(
@@ -234,12 +235,15 @@ def initialize_megatron(
         # Megatron's MPU is the master. Complete initialization right away.
         pg_collection = finish_mpu_init()
 
+        if cfg.dist.preprocess_data_on_cpu:
+            return pg_collection
+
         # Autoresume.
         if training:
             _init_autoresume()
 
         # Compile dependencies.
-        if training and not skip_dependency_compilation and not cfg.dist.preprocess_data_on_cpu:
+        if training and not skip_dependency_compilation:
             _compile_dependencies()
 
         if tp_comm_overlap:
@@ -501,8 +505,10 @@ def _initialize_distributed(get_embedding_ranks, get_position_embedding_ranks, s
                 model_config.tensor_model_parallel_size,
                 model_config.pipeline_model_parallel_size,
                 model_config.virtual_pipeline_model_parallel_size,
-                pipeline_model_parallel_comm_backend=model_config.pipeline_model_parallel_comm_backend,
-                use_sharp=cfg.dist.use_sharp,
+                pipeline_model_parallel_comm_backend=(
+                    None if cpu_preprocess else model_config.pipeline_model_parallel_comm_backend
+                ),
+                use_sharp=cfg.dist.use_sharp and not cpu_preprocess,
                 create_separate_param_all_gather_groups=cfg.dist.create_separate_param_all_gather_groups,
                 gtp_remat_size=model_config.gtp_weight_remat_size,
                 expert_gtp_remat_size=model_config.expert_gtp_weight_remat_size,
@@ -516,13 +522,15 @@ def _initialize_distributed(get_embedding_ranks, get_position_embedding_ranks, s
                 expert_num_distributed_optimizer_instances=expert_num_distributed_optimizer_instances,
                 expert_tensor_parallel_size=model_config.expert_tensor_parallel_size,
                 distributed_timeout_minutes=cfg.dist.distributed_timeout_minutes,
-                nccl_communicator_config_path=cfg.dist.nccl_communicator_config_path,
+                nccl_communicator_config_path=(
+                    None if cpu_preprocess else cfg.dist.nccl_communicator_config_path
+                ),
                 order='tp-cp-ep-dp-pp' if not cfg.dist.use_tp_pp_dp_mapping else 'tp-cp-ep-pp-dp',
                 get_embedding_ranks=get_embedding_ranks,
                 get_position_embedding_ranks=get_position_embedding_ranks,
                 create_gloo_process_groups=cfg.dist.use_gloo_process_groups,
                 high_priority_stream_groups=cfg.dist.high_priority_stream_groups,
-                sharp_enabled_group=cfg.dist.sharp_enabled_group,
+                sharp_enabled_group=None if cpu_preprocess else cfg.dist.sharp_enabled_group,
             )
             print_rank_0(
                 f"> initialized tensor model parallel with size "

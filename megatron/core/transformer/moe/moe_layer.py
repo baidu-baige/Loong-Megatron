@@ -823,6 +823,81 @@ class MoELayer(TEPartialCaptureMoEMixin, BaseMoELayer):
             self._latent_shared_expert_output = None
         return self.token_dispatcher.finalize_layer_output(output)
 
+    def _echo_preprocess(self, hidden_states, probs, routes, padding_mask, packed_seq_params):
+        if (
+            self.config.moe_token_dispatcher_type == "flex"
+            and self.config.moe_flex_dispatcher_backend == "deepep"
+        ):
+            # ECHO may move all routes away from a token. Explicit invalid indices
+            # avoid DeepEP's score-based top-k selecting an inactive slot.
+            kept, indices = routes.to(torch.int).topk(self.config.moe_router_topk, dim=-1)
+            routes = indices.masked_fill(kept == 0, -1)
+        return self.preprocess(hidden_states, probs, routes, padding_mask, packed_seq_params)
+
+    def _echo_resident_compute(self, dispatched, counts, probs):
+        if self._memory_monitor is not None and self.training and dispatched.is_cuda:
+            self._memory_monitor.record(
+                self.layer_number, self.is_mtp_layer, dispatched.device, counts
+            )
+        output, bias = apply_module(self.experts)(dispatched, counts, probs)
+        assert bias is None
+        return output
+
+    def echo_route_and_preprocess(
+        self, hidden_states, padding_mask, packed_seq_params, *, prepared=None
+    ):
+        """Prepare the native dispatch inputs and placement state for one schedule plan."""
+        from megatron.core.transformer.moe.echo import prepare_echo, reroute_echo
+
+        self.select_token_dispatcher()
+        probs, routes = self.route(
+            hidden_states, padding_mask, packed_seq_params=packed_seq_params
+        )
+        if prepared is None:
+            prepared = prepare_echo(self, routes)
+        probs, routes, plan, placements = reroute_echo(self, probs, routes, prepared)
+        tokens, probs = self._echo_preprocess(
+            hidden_states, probs, routes, padding_mask, packed_seq_params
+        )
+        return tokens, probs, prepared, plan, placements
+
+    def echo_routed_experts_compute(
+        self, hidden_states, probs, prepared, plan, placements, *, log_dispatch
+    ):
+        """Consume one schedule plan's ECHO placement and prepare the token combine."""
+        from megatron.core.transformer.moe.echo import compute_echo_experts, record_echo
+
+        tokens, counts, scores = self.token_dispatcher.dispatch_postprocess(hidden_states, probs)
+        if log_dispatch:
+            record_echo(self, prepared, counts)
+
+        def experts(tokens, counts, scores):
+            return compute_echo_experts(
+                self, tokens, counts, scores, plan, placements, self._echo_resident_compute,
+            )
+
+        if (
+            self.training
+            and self.config.recompute_granularity == "selective"
+            and {"routed_experts", "a2a_overlap_mlp"}.intersection(self.config.recompute_modules)
+        ):
+            # Keep the resident and replica parameter contributions in one backward graph
+            # so the parameter's DDP hook runs after both contributions. Replay the weight
+            # exchange with expert compute. Token permutation and dispatch stay outside.
+            input_offload = off_interface(
+                self.config.fine_grained_activation_offloading
+                and "dispatched_input" in self.config.offload_modules,
+                tokens, "dispatched_input", only_input=True,
+            )
+            with input_offload as tokens:
+                output = precision_aware_checkpoint(
+                    experts, self.config, self.tp_group, tokens, counts, scores
+                )
+            output = input_offload.group_offload(output)
+        else:
+            output = experts(tokens, counts, scores)
+        return self.token_dispatcher.combine_preprocess(output)
+
     def router_and_preprocess(self, hidden_states: torch.Tensor):
         """This method is a combined method of route and preprocess. Deprecated."""
 
@@ -886,15 +961,7 @@ class MoELayer(TEPartialCaptureMoEMixin, BaseMoELayer):
 
             def echo_dispatch(inputs, probs, routes):
                 nonlocal logged
-                if (
-                    self.config.moe_token_dispatcher_type == "flex"
-                    and self.config.moe_flex_dispatcher_backend == "deepep"
-                ):
-                    # DeepEP's bool metadata selects top-k from the scores. ECHO may
-                    # move all routes off a token, so pass explicit invalid indices.
-                    kept, indices = routes.to(torch.int).topk(self.config.moe_router_topk, dim=-1)
-                    routes = indices.masked_fill(kept == 0, -1)
-                local_tokens, probs = self.preprocess(
+                local_tokens, probs = self._echo_preprocess(
                     inputs, probs, routes, padding_mask, packed_seq_params
                 )
                 dispatched = self.token_dispatcher.dispatch_postprocess(*self.dispatch(local_tokens, probs))
@@ -904,10 +971,6 @@ class MoELayer(TEPartialCaptureMoEMixin, BaseMoELayer):
                 return dispatched
 
             def resident_compute(dispatched, counts, probs):
-                if self._memory_monitor is not None and self.training and dispatched.is_cuda:
-                    self._memory_monitor.record(
-                        self.layer_number, self.is_mtp_layer, dispatched.device, counts
-                    )
                 if recompute_experts:
                     input_offload = off_interface(
                         self.config.fine_grained_activation_offloading
@@ -915,15 +978,13 @@ class MoELayer(TEPartialCaptureMoEMixin, BaseMoELayer):
                         dispatched, "dispatched_input", only_input=True,
                     )
                     with input_offload as dispatched:
-                        output, bias = precision_aware_checkpoint(
-                            apply_module(self.experts), self.config, self.tp_group,
+                        output = precision_aware_checkpoint(
+                            self._echo_resident_compute, self.config, self.tp_group,
                             dispatched, counts, probs,
                         )
                     output = input_offload.group_offload(output)
-                else:
-                    output, bias = apply_module(self.experts)(dispatched, counts, probs)
-                assert bias is None
-                return output
+                    return output
+                return self._echo_resident_compute(dispatched, counts, probs)
 
             def echo_combine(output):
                 return self.combine(self.token_dispatcher.combine_preprocess(output))
