@@ -3051,8 +3051,13 @@ class TransformerConfig(ModelParallelConfig):
                 raise ValueError("ECHO spare expert count must be a positive multiple of EP size.")
             if self.moe_echo_algorithm not in ("greedy", "sinkhorn"):
                 raise ValueError("ECHO algorithm must be greedy or sinkhorn.")
+            if self.fp8_param and (
+                self.moe_echo_expert_dispatcher_type != "hybridep"
+                or self.fp8_recipe not in (Fp8Recipe.mxfp8, Fp8Recipe.blockwise)
+            ):
+                raise ValueError("ECHO FP8 parameters require HybridEP with MXFP8 or blockwise FP8.")
             if (
-                self.fp8_param or self.fp4 or self.moe_latent_size
+                self.fp4 or self.moe_latent_size
                 or self.moe_megakernel_backend
                 or self.moe_virtual_expert_load_balance or self.cuda_graph_impl != "none"
                 or self.delay_wgrad_compute
@@ -3063,11 +3068,13 @@ class TransformerConfig(ModelParallelConfig):
                 or self.activation_func_tanh_clamp_scale is not None
                 or self.glu_linear_offset != 0 or self.moe_mlp_glu_interleave_size
             ):
-                raise ValueError("ECHO requires eager experts with unquantized primary weights and standard layouts.")
+                raise ValueError("ECHO requires eager experts with standard layouts.")
             if self.fp8 and (
                 not self.bf16 or not self.gradient_accumulation_fusion or not self.moe_grouped_gemm
             ):
-                raise ValueError("ECHO FP8 compute requires BF16 weights and fused grouped expert gradients.")
+                raise ValueError(
+                    "ECHO FP8 compute requires BF16 model dtype and fused grouped expert gradients."
+                )
             if self.moe_echo_expert_dispatch_overlap and self.add_bias_linear:
                 raise ValueError("Disable ECHO weight dispatch overlap when expert bias is enabled.")
             if self.moe_echo_expert_dispatch_overlap and (

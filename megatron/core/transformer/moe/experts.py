@@ -366,7 +366,7 @@ class TEGroupedMLP(MegatronModule):
             replica_config = copy(self.config)
             replica_config.gradient_accumulation_fusion = False
             slots = self.config.moe_num_echo_experts // self.ep_group.size()
-            # TE's virtual slots accept transient BF16 weights and disable its
+            # TE's virtual slots accept transient weights and disable its
             # per-microbatch weight cache. The replicas are not model parameters.
             self._echo_replica_linears = (
                 submodules.linear_fc1(
@@ -541,8 +541,10 @@ class TEGroupedMLP(MegatronModule):
         if not getattr(self.linear_fc2.weight0, "is_distributed_weight", False):
             self.linear_fc2.wgrad_store = _VirtualExpertFC2WgradStore(load_balancer)
 
-    def echo_replica_forward(self, inputs, counts, probs, weights, templates):
-        """Run temporary BF16 clone weights through the same TE FP8 expert computation."""
+    def echo_replica_forward(
+        self, inputs, counts, probs, weights, templates, *, quantized_requires_grad=None
+    ):
+        """Run temporary clone weights through the same TE FP8 expert computation."""
         linears = self._echo_replica_linears
         probs = probs.unsqueeze(-1)
         unpadded_counts = counts
@@ -554,16 +556,30 @@ class TEGroupedMLP(MegatronModule):
         parameters = [(linear, "weight") for linear in linears]
         if len(templates) > len(linears):
             parameters.extend((linear, "bias") for linear in linears)
-        placeholders = [torch.zeros_like(template) for template in templates]
+        if quantized_requires_grad is None:
+            placeholders = [torch.zeros_like(template) for template in templates]
+        else:
+            # TE expects the same storage type and a valid quantizer in every
+            # GEMM slot. Inactive slots must not accumulate into the active owner.
+            placeholders = [
+                tensor.detach().requires_grad_(quantized_requires_grad)
+                for tensor in next(iter(weights.values()))
+            ]
         try:
             for slot in range(len(counts)):
                 packed = weights.get(slot)
-                slot_weights = placeholders if packed is None else [
-                    value.view_as(template).to(template.dtype)
-                    for value, template in zip(
-                        packed.split([template.numel() for template in templates]), templates, strict=True
-                    )
-                ]
+                if packed is None:
+                    slot_weights = placeholders
+                elif quantized_requires_grad is not None:
+                    slot_weights = packed
+                else:
+                    slot_weights = [
+                        value.view_as(template).to(template.dtype)
+                        for value, template in zip(
+                            packed.split([template.numel() for template in templates]),
+                            templates, strict=True,
+                        )
+                    ]
                 for (linear, parameter), tensor in zip(parameters, slot_weights, strict=True):
                     object.__setattr__(linear, f"{parameter}{slot}", tensor)
             output = self._unfused_forward(inputs, counts, probs, replica_linears=linears)
@@ -573,6 +589,15 @@ class TEGroupedMLP(MegatronModule):
                     object.__setattr__(linear, f"{parameter}{slot}", None)
         if hasattr(self, '_echo_replica_unpadding'):
             output = self._echo_replica_unpadding(output, unpadded_counts)
+        if quantized_requires_grad is not None and any(
+            count and slot not in weights for slot, count in enumerate(unpadded_counts)
+        ):
+            # Drop-and-pad may dispatch rows to an inactive slot. The borrowed
+            # operand (including its bias) must never contribute to the combine.
+            output = torch.cat([
+                rows if slot in weights else torch.zeros_like(rows)
+                for slot, rows in enumerate(output.split(unpadded_counts))
+            ])
         return output
 
     def _apply_packed_bias(

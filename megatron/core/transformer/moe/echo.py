@@ -188,8 +188,12 @@ class _FusedReplicaWeight(torch.autograd.Function):
     """Accumulate replica gradients in the same buffer as the resident expert."""
 
     @staticmethod
-    def forward(ctx, weight):
+    def forward(ctx, weight, quantized_transport):
         ctx.weight = weight
+        if quantized_transport:
+            # Only the autograd edge is used here. HybridEP reads the real
+            # quantized parameter through its raw data and scale planes.
+            return torch.zeros((), dtype=torch.float32, device=weight.device).expand(weight.numel())
         return weight.float().reshape(-1) if weight.dtype == torch.bfloat16 else weight.reshape(-1)
 
     @staticmethod
@@ -197,8 +201,8 @@ class _FusedReplicaWeight(torch.autograd.Function):
         weight = ctx.weight
         # TE writes the resident contribution directly to main_grad. DDP therefore
         # ignores ordinary parameter gradients, including the replica's contribution.
-        weight.main_grad.add_(grad.view_as(weight))
-        return torch._efficientzerotensor(weight.shape, dtype=weight.dtype, device=weight.device)
+        weight.main_grad.add_(grad.reshape(weight.shape))
+        return torch._efficientzerotensor(weight.shape, dtype=weight.dtype, device=weight.device), None
 
 
 def _expert_parameters(experts, local_index, add_bias):
@@ -450,19 +454,34 @@ def _pack_echo_weights(layer, plan, templates):
     config = layer.config
     rank, ranks = layer.ep_group.rank(), layer.ep_group.size()
     local_experts = layer.num_local_experts
+    quantized_transport = False
+    if config.moe_echo_expert_dispatcher_type == "hybridep" and config.fp8_param:
+        from megatron.core.fp8_utils import is_float8tensor
+
+        ensure_params_ready(templates)
+        quantized_transport = any(is_float8tensor(weight) for weight in templates)
     wide_grad = layer.training and templates[0].dtype == torch.bfloat16
     weight_size = sum(param.numel() for param in templates)
     weight_send, weight_recv = [0] * ranks, [0] * ranks
     outgoing_weights = [[] for _ in range(ranks)]
+    outgoing_parameters = [[] for _ in range(ranks)]
     accumulators = {}
     for expert, destination, _ in plan:
         home = expert // local_experts
         if home == rank:
             weights = _expert_parameters(layer.experts, expert % local_experts, config.add_bias_linear)
             ensure_params_ready(weights)
+            if quantized_transport:
+                outgoing_parameters[destination].append(weights)
             for weight in weights:
                 if config.gradient_accumulation_fusion and weight.requires_grad:
-                    outgoing_weights[destination].append(_FusedReplicaWeight.apply(weight))
+                    outgoing_weights[destination].append(
+                        _FusedReplicaWeight.apply(weight, quantized_transport)
+                    )
+                elif quantized_transport:
+                    outgoing_weights[destination].append(
+                        torch.zeros((), dtype=torch.float32, device=weight.device).expand(weight.numel())
+                    )
                 elif wide_grad:
                     if weight not in accumulators:
                         accumulators[weight] = weight.float().reshape(-1)
@@ -472,9 +491,10 @@ def _pack_echo_weights(layer, plan, templates):
             weight_send[destination] += weight_size
         if destination == rank:
             weight_recv[home] += weight_size
-    packed_weights = torch.cat(
-        [weight for dest in outgoing_weights for weight in dest] or [templates[0].new_empty(0)]
-    )
+    weight_values = [weight for dest in outgoing_weights for weight in dest]
+    packed_weights = torch.empty(0, device=templates[0].device, dtype=templates[0].dtype)
+    if not quantized_transport and weight_values:
+        packed_weights = torch.cat(weight_values)
     if wide_grad:
         packed_weights = packed_weights.float()
     # Each collective must participate in backward on every EP rank, even if this
@@ -482,7 +502,10 @@ def _pack_echo_weights(layer, plan, templates):
     if torch.is_grad_enabled():
         if not packed_weights.requires_grad:
             packed_weights.requires_grad_()
-    return packed_weights, weight_send, weight_recv
+    quantized = None
+    if quantized_transport:
+        quantized = (weight_values, [weight for dest in outgoing_parameters for weight in dest])
+    return packed_weights, weight_send, weight_recv, quantized
 
 
 def compute_echo_experts(
@@ -509,7 +532,8 @@ def compute_echo_experts(
     weight_size = sum(param_sizes)
     if packed is None:
         packed = _pack_echo_weights(layer, plan, templates)
-    packed_weights, weight_send, weight_recv = packed
+    packed_weights, weight_send, weight_recv, quantized = packed
+    quantized_transport = quantized is not None
     # Some ranks have no replicas and others have no resident tokens. Make the
     # weight-return collective precede both token dispatch gradients everywhere.
     dependency = inputs[:0].sum() + dispatch_probs[:0].sum()
@@ -521,22 +545,31 @@ def compute_echo_experts(
     if use_hybridep:
         from megatron.core.transformer.moe.echo_hybridep import (
             exchange_hybridep_weights,
+            exchange_quantized_hybridep_weights,
+            record_quantized_replica_stream,
             weight_dispatch_stream,
         )
 
         if config.moe_echo_expert_dispatch_overlap:
             weight_stream = weight_dispatch_stream(packed_weights.device)
-        cloned_weights = exchange_hybridep_weights(
-            packed_weights, weight_size=weight_size, send=weight_send, receive=weight_recv,
-            plan=plan, local_experts=local_experts, group=group,
-            slots=config.moe_num_echo_experts // ranks, sms=config.moe_flex_dispatcher_num_sms,
-            stream=weight_stream,
+        transport = dict(
+            send=weight_send, receive=weight_recv, plan=plan, local_experts=local_experts,
+            group=group, slots=config.moe_num_echo_experts // ranks,
+            sms=config.moe_flex_dispatcher_num_sms, stream=weight_stream,
         )
+        if quantized_transport:
+            cloned_weights = exchange_quantized_hybridep_weights(
+                packed_weights, quantized[0], outgoing=quantized[1], templates=templates, **transport,
+            )
+        else:
+            cloned_weights = (exchange_hybridep_weights(
+                packed_weights, weight_size=weight_size, **transport,
+            ),)
     else:
-        cloned_weights = _ExpertWeightExchange.apply(
+        cloned_weights = (_ExpertWeightExchange.apply(
             packed_weights, group, weight_send, weight_recv, pending,
             torch.bfloat16 if config.fp8 else packed_weights.dtype,
-        )
+        ),)
         if not config.moe_echo_expert_dispatch_overlap:
             pending[0].wait()
 
@@ -544,19 +577,34 @@ def compute_echo_experts(
         inputs[:home_tokens], tokens_per_expert[:local_experts], dispatch_probs[:home_tokens]
     )
     if weight_stream is not None:
-        compute_stream = torch.cuda.current_stream(cloned_weights.device)
+        compute_stream = torch.cuda.current_stream(cloned_weights[-1].device)
         compute_stream.wait_stream(weight_stream)
-        cloned_weights.record_stream(compute_stream)
+        if quantized_transport:
+            record_quantized_replica_stream(cloned_weights[:-1], compute_stream)
+        else:
+            cloned_weights[0].record_stream(compute_stream)
     elif pending and config.moe_echo_expert_dispatch_overlap:
         pending[0].wait()
-    def replica_compute(replica_inputs, replica_probs, cloned_weights):
-        weight_slices = list(cloned_weights.split(weight_recv))
+
+    def replica_compute(replica_inputs, replica_probs, *cloned_weights):
+        if quantized_transport:
+            parameter_count = len(templates)
+            spans = [length // weight_size * parameter_count for length in weight_recv]
+            weight_slices = []
+            offset = 0
+            for span in spans:
+                weight_slices.append(cloned_weights[offset:offset + span])
+                offset += span
+            weight_span = parameter_count
+        else:
+            weight_slices = list(cloned_weights[0].split(weight_recv))
+            weight_span = weight_size
         replica_weights = {}
         for expert, destination, slot in placements:
             if destination == rank:
                 home = expert // local_experts
-                weights = weight_slices[home][:weight_size]
-                weight_slices[home] = weight_slices[home][weight_size:]
+                weights = weight_slices[home][:weight_span]
+                weight_slices[home] = weight_slices[home][weight_span:]
                 replica_weights[slot] = weights
         if not config.moe_pad_expert_input_to_capacity and any(
             count and slot not in replica_weights
@@ -564,9 +612,13 @@ def compute_echo_experts(
         ):
             raise RuntimeError("ECHO token dispatch populated an inactive replica slot.")
         if config.fp8:
+            if not replica_weights:
+                # Drop-and-pad can supply fixed rows even with no incoming clones.
+                return replica_inputs * 0
             return layer.experts.echo_replica_forward(
                 replica_inputs, counts_by_slot[local_experts:], replica_probs,
                 {slot - local_experts: weights for slot, weights in replica_weights.items()}, templates,
+                quantized_requires_grad=cloned_weights[-1].requires_grad if quantized_transport else None,
             )
         outputs = []
         offset = 0
@@ -615,13 +667,13 @@ def compute_echo_experts(
         from megatron.core.transformer.utils import precision_aware_checkpoint
 
         replica_output = precision_aware_checkpoint(
-            replica_compute, config, layer.tp_group, replica_inputs, replica_probs, cloned_weights
+            replica_compute, config, layer.tp_group, replica_inputs, replica_probs, *cloned_weights
         )
     else:
-        replica_output = replica_compute(replica_inputs, replica_probs, cloned_weights)
+        replica_output = replica_compute(replica_inputs, replica_probs, *cloned_weights)
     # Every EP rank must join the weight gradient exchange, even when none of
     # its local clone slots received tokens.
-    output = torch.cat((resident_output, replica_output)) + cloned_weights[:0].sum().to(inputs.dtype)
+    output = torch.cat((resident_output, replica_output)) + cloned_weights[-1][:0].sum().to(inputs.dtype)
     return F.pad(output, (0, 0, 0, inputs.shape[0] - output.shape[0]))
 
 
@@ -640,7 +692,12 @@ def run_echo(
         # accumulation is ready. The fine-grained schedule orders its nodes explicitly.
         templates = _expert_parameters(layer.experts, 0, layer.config.add_bias_linear)
         packed = _pack_echo_weights(layer, plan, templates)
-        scores = scores + packed[0][:0].sum().to(scores.dtype)
+        packed_weights, _, _, quantized = packed
+        dependency = packed_weights[:0].sum()
+        if quantized is not None:
+            owner_edges, _ = quantized
+            dependency = sum((edge[:0].sum() for edge in owner_edges), dependency)
+        scores = scores + dependency.to(scores.dtype)
     inputs, counts, scores = dispatch(scores, routing_map)
     output = compute_echo_experts(
         layer, inputs, counts, scores, plan, placements, resident_compute,
