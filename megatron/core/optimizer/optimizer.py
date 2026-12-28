@@ -523,6 +523,7 @@ class MegatronOptimizer(ABC):
             grads,
             grad_stats_parallel_group=grad_stats_parallel_group,
             legacy_scalar_grad_norm=self.config.legacy_scalar_grad_norm,
+            fp64_grad_norm=self.config.fp64_grad_norm,
         )
 
     @torch.no_grad()

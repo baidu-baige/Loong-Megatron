@@ -504,6 +504,9 @@ class OptimizerConfig:
     clip_grad: float = 1.0
     """Gradient clipping based on global L2 norm."""
 
+    fp64_grad_norm: bool = False
+    """Accumulate squared L2 norms in FP64 across optimizer shards before clipping."""
+
     legacy_scalar_grad_norm: bool = False
     """Take the final norm root as a Python scalar to reproduce legacy rounding."""
 
