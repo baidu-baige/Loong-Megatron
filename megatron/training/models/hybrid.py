@@ -8,18 +8,8 @@ import torch
 
 from megatron.core.distributed.distributed_data_parallel_config import DistributedDataParallelConfig
 from megatron.core.enums import ModelType
-from megatron.core.models.hybrid.hybrid_layer_specs import hybrid_inference_stack_spec
-from megatron.core.models.hybrid.hybrid_layer_specs import (
-    hybrid_stack_spec as default_hybrid_stack_spec,
-)
-from megatron.core.models.hybrid.hybrid_layer_specs import (
-    wide_residual_hybrid_inference_stack_spec,
-    wide_residual_hybrid_stack_spec,
-    with_norm_backend,
-)
 from megatron.core.models.hybrid.hybrid_model import HybridModel
 from megatron.core.pipeline_parallel.utils import is_pp_first_stage, is_pp_last_stage
-from megatron.core.post_training.modelopt.hybrid.model_specs import get_hybrid_stack_modelopt_spec
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.transformer.module import Float16Module, MegatronModule
 from megatron.core.transformer.spec_utils import ModuleSpec
@@ -148,6 +138,17 @@ def resolve_hybrid_stack_spec(model_config: HybridModelConfig) -> ModuleSpec:
 
     ``rmsnorm_impl`` chooses the norm backend of the returned spec (``with_norm_backend``).
     """
+    from megatron.core.models.hybrid.hybrid_layer_specs import hybrid_inference_stack_spec
+    from megatron.core.models.hybrid.hybrid_layer_specs import (
+        hybrid_stack_spec as default_hybrid_stack_spec,
+    )
+    from megatron.core.models.hybrid.hybrid_layer_specs import (
+        wide_residual_hybrid_inference_stack_spec,
+        wide_residual_hybrid_stack_spec,
+        with_norm_backend,
+    )
+    from megatron.core.post_training.modelopt.hybrid.model_specs import get_hybrid_stack_modelopt_spec
+
     norm_backend = model_config.transformer.rmsnorm_impl
     if model_config.hybrid_stack_spec is not None:
         return with_norm_backend(model_config.hybrid_stack_spec, norm_backend)

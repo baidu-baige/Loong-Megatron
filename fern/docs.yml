@@ -26,7 +26,7 @@ versions:
     slug: "0.21.0"
     default: true
   - display-name: "Nightly"
-    ref: main
+    ref: loong-main/core_v0.21.0
     slug: nightly
   - display-name: "Archives"
     path: versions/archives.yml

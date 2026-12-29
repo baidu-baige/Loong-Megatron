@@ -31,6 +31,7 @@ from megatron.core.process_groups_config import (
 from megatron.core.tensor_parallel.mappings import all_gather_last_dim_from_tensor_parallel_region
 from megatron.core.transformer.identity_op import IdentityOp
 from megatron.core.transformer.module import MegatronModule, TwoStageAttentionLayer
+from megatron.core.transformer.spec_utils import ModuleSpec, build_module
 from megatron.core.transformer.utils import is_layer_window_attention
 from megatron.core.typed_torch import apply_module, copy_signature, not_none
 from megatron.core.utils import (
@@ -276,6 +277,7 @@ class SelfAttentionSubmodules:
     linear_proj: LinearProjBuilder
     q_layernorm: LayerNormBuilder | None = None
     k_layernorm: LayerNormBuilder | None = None
+    apply_rotary_fn: Callable[..., Tensor] | ModuleSpec | None = None
 
 
 @dataclass
@@ -288,6 +290,7 @@ class CrossAttentionSubmodules:
     linear_kv: LinearLayerBuilder
     core_attention: CoreAttentionBuilder
     linear_proj: LinearProjBuilder
+    apply_rotary_fn: Callable[..., Tensor] | ModuleSpec | None = None
 
 
 class Attention(MegatronModule, TwoStageAttentionLayer, ABC):
@@ -325,6 +328,12 @@ class Attention(MegatronModule, TwoStageAttentionLayer, ABC):
         self.attention_type = attention_type
         self.batch_invariant_mode = config.batch_invariant_mode
         self.flash_attention_version = config.flash_attention_version
+        rotary_spec = getattr(submodules, 'apply_rotary_fn', None)
+        self.apply_rotary_fn = (
+            build_module(rotary_spec) if isinstance(rotary_spec, (ModuleSpec, type)) else rotary_spec
+        )
+        if self.apply_rotary_fn is None:
+            self.apply_rotary_fn = apply_rotary_pos_emb
 
         # Cache the YaRN concentration factor (a.k.a. attention factor / mscale),
         # which is a pure function of the config and is reused on every forward
@@ -1524,6 +1533,17 @@ class Attention(MegatronModule, TwoStageAttentionLayer, ABC):
             and not inference_context.is_static_batching()
             and inference_context.use_flashinfer_fused_rope
         )
+        custom_rotary = self.apply_rotary_fn is not apply_rotary_pos_emb
+        if custom_rotary and (
+            is_using_flash_decode
+            or is_using_flashinfer_rope
+            or (
+                rotary_pos_emb is not None
+                and inference_context is not None
+                and inference_context.is_dynamic_batching()
+            )
+        ):
+            raise ValueError("Custom rotary callbacks require the unfused static rotary path.")
         if is_using_flash_decode or is_using_flashinfer_rope:
             # flash decode and flash-infer fused rope use rotary_pos_cos and rotary_pos_sin
             rotary_pos_emb = None
@@ -1540,7 +1560,7 @@ class Attention(MegatronModule, TwoStageAttentionLayer, ABC):
         # Get the query, key and value tensors based on the type of attention -
         # self or cross attn.
         nvtx_range_push(suffix="qkv")
-        split_qkv = (self.attention_type == "cross") or not all(
+        split_qkv = custom_rotary or (self.attention_type == "cross") or not all(
             [
                 not self.config.test_mode,
                 self.config.fused_single_qkv_rope,
@@ -1557,7 +1577,7 @@ class Attention(MegatronModule, TwoStageAttentionLayer, ABC):
         )
         # Check if fused_single_qkv_rope is requested but either unavailable or not
         # supported for the current use case.
-        if self.attention_type != "cross":
+        if self.attention_type != "cross" and not custom_rotary:
             assert not (
                 self.config.fused_single_qkv_rope and split_qkv
             ), "fused_single_qkv_rope requested but not available/supported for the config."
@@ -1681,17 +1701,19 @@ class Attention(MegatronModule, TwoStageAttentionLayer, ABC):
                 rope_freqs_max_seqlen = None
 
             if split_qkv:
+                # The legacy callback takes the runtime CP group but no backend-specific bound.
+                rotary_kwargs = {} if custom_rotary else {"max_seqlen": rope_freqs_max_seqlen}
                 if q_pos_emb is not None:
                     # TODO VIJAY: simplify
                     if inference_context is None or inference_context.is_static_batching():
-                        query = apply_rotary_pos_emb(
+                        query = self.apply_rotary_fn(
                             query,
                             q_pos_emb,
                             config=self.config,
                             cu_seqlens=cu_seqlens_q,
                             mscale=self._yarn_concentration_factor,
                             cp_group=runtime_cp_group,
-                            max_seqlen=rope_freqs_max_seqlen,
+                            **rotary_kwargs,
                         )
                     else:
                         query = inference_context.apply_rotary_emb_query(
@@ -1703,14 +1725,14 @@ class Attention(MegatronModule, TwoStageAttentionLayer, ABC):
                             mscale=self._yarn_concentration_factor,
                         )
                 if k_pos_emb is not None:
-                    key = apply_rotary_pos_emb(
+                    key = self.apply_rotary_fn(
                         key,
                         k_pos_emb,
                         config=self.config,
                         cu_seqlens=cu_seqlens_kv,
                         mscale=self._yarn_concentration_factor,
                         cp_group=runtime_cp_group,
-                        max_seqlen=rope_freqs_max_seqlen,
+                        **rotary_kwargs,
                     )
             elif self._has_qk_norm():
                 # The norm modules are not called, so their param pre-hooks don't run: publish

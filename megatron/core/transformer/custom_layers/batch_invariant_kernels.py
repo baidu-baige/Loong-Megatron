@@ -1201,6 +1201,26 @@ def _get_te_native_grouped_workspace(device: int, layout: str) -> torch.Tensor:
     return torch.empty(_TE_WORKSPACE_SIZE_FN_ORIG(), dtype=torch.uint8, device=device)
 
 
+def _te_workspace_module():
+    import transformer_engine.pytorch.cpp_extensions.gemm as gemm
+
+    if hasattr(gemm, "get_cublas_workspace_size_bytes"):
+        return gemm
+    # TE 2.9 passes the workspace explicitly from module.base.get_workspace.
+    import transformer_engine.pytorch.module.base as base
+
+    return base
+
+
+def _set_te_workspace_size(module, size_fn):
+    module.get_cublas_workspace_size_bytes = size_fn
+    workspace = getattr(module, "get_cublas_workspace", None)
+    if hasattr(workspace, "cache_clear"):
+        workspace.cache_clear()
+    elif hasattr(module, "_cublas_workspace"):
+        module._cublas_workspace = None
+
+
 def _enable_te_native_workspace_starvation(workspace_bytes: int = _TE_NATIVE_WORKSPACE_BYTES):
     """Make the NATIVE cuBLASLt GEMM kernels batch-invariant via workspace starvation.
 
@@ -1214,10 +1234,10 @@ def _enable_te_native_workspace_starvation(workspace_bytes: int = _TE_NATIVE_WOR
 
     Two knobs must both land:
     - cuBLASLt env pins for kernels that honor them (set before first use).
-    - Transformer Engine's own workspace: TE (<= 2.15 verified) hardcodes 32MiB in
+    - Transformer Engine's own workspace: TE (<= 2.15 verified) sets a device-specific size in
       get_cublas_workspace_size_bytes() and ignores CUBLASLT_WORKSPACE_SIZE, so the
       env pin alone never engages for TE-launched GEMMs — patch the size fn and
-      clear its lru_cache.
+      clear the cached workspace.
     """
     import logging
     import os
@@ -1250,13 +1270,12 @@ def _enable_te_native_workspace_starvation(workspace_bytes: int = _TE_NATIVE_WOR
     try:
         import transformer_engine.pytorch.cpp_extensions.gemm as _te_gemm_mod
 
+        workspace_module = _te_workspace_module()
         if _TE_WORKSPACE_SIZE_FN_ORIG is None and hasattr(
-            _te_gemm_mod, "get_cublas_workspace_size_bytes"
+            workspace_module, "get_cublas_workspace_size_bytes"
         ):
-            _TE_WORKSPACE_SIZE_FN_ORIG = _te_gemm_mod.get_cublas_workspace_size_bytes
-            _te_gemm_mod.get_cublas_workspace_size_bytes = lambda: workspace_bytes
-            if hasattr(getattr(_te_gemm_mod, "get_cublas_workspace", None), "cache_clear"):
-                _te_gemm_mod.get_cublas_workspace.cache_clear()
+            _TE_WORKSPACE_SIZE_FN_ORIG = workspace_module.get_cublas_workspace_size_bytes
+            _set_te_workspace_size(workspace_module, lambda: workspace_bytes)
         # Only device-metadata grouped GEMM needs the full workspace. Gate that
         # exception at dispatch, including BF16 modules in a mixed recipe; dense
         # and legacy grouped GEMMs retain their restricted workspace.
@@ -1290,11 +1309,7 @@ def _disable_te_native_workspace_starvation():
         _TE_GROUPED_WORKSPACE_FN_ORIG = None
     if _TE_WORKSPACE_SIZE_FN_ORIG is not None:
         try:
-            import transformer_engine.pytorch.cpp_extensions.gemm as _te_gemm_mod
-
-            _te_gemm_mod.get_cublas_workspace_size_bytes = _TE_WORKSPACE_SIZE_FN_ORIG
-            if hasattr(getattr(_te_gemm_mod, "get_cublas_workspace", None), "cache_clear"):
-                _te_gemm_mod.get_cublas_workspace.cache_clear()
+            _set_te_workspace_size(_te_workspace_module(), _TE_WORKSPACE_SIZE_FN_ORIG)
         except ImportError:
             pass
         _TE_WORKSPACE_SIZE_FN_ORIG = None

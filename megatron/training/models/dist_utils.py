@@ -147,6 +147,8 @@ def prepare_existing_model_chunks_for_distributed_training(
     use_layer_wise_distributed_optimizer: bool = False,
     layer_wise_param_layout: str = "padded",
     device: torch.device | str | None = None,
+    materialize_meta: Callable[..., MegatronModule] | None = None,
+    pre_ddp_hook: Callable[[list[MegatronModule]], None] | None = None,
 ) -> list[MegatronModule]:
     """Apply the shared post-build distributed lifecycle to already-built model chunks.
 
@@ -163,6 +165,8 @@ def prepare_existing_model_chunks_for_distributed_training(
         use_torch_fsdp2: Whether to use Torch FSDP 2.0.
         wrap_with_ddp: Set to False to skip the DDP/FSDP wrapper.
         data_parallel_random_init: Whether to broadcast parameters from data-parallel rank 0.
+        materialize_meta: Optional materializer for modules with custom parameter metadata.
+        pre_ddp_hook: Prepare replicated parameters after placement and before DDP bucketing.
         device: Explicit final device. None preserves the default placement policy.
         mixed_precision_wrapper: Mixed precision wrapper applied per model stage, e.g. ``Float16Module``.
             Pass ``None`` to skip.
@@ -207,8 +211,9 @@ def prepare_existing_model_chunks_for_distributed_training(
 
     # Materialize tensors on meta device (GPU allocation) if not using FSDP2 and not using Megatron FSDP.
     if init_model_with_meta_device and not use_torch_fsdp2 and not use_megatron_fsdp:
+        materialize = materialize_meta or to_empty_if_meta_device
         model_list = [
-            to_empty_if_meta_device(model_module, device=target_device)
+            materialize(model_module, device=target_device)
             for model_module in model_list
         ]
 
@@ -216,6 +221,8 @@ def prepare_existing_model_chunks_for_distributed_training(
         correct_amax_history_if_needed(model_list)
 
     if wrap_with_ddp:
+        if pre_ddp_hook is not None:
+            pre_ddp_hook(model_list)
         model_list = _ddp_wrap(
             model_list,
             data_parallel_random_init,

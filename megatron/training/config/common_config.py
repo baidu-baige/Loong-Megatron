@@ -110,6 +110,12 @@ class DistributedInitConfig:
     external_gpu_device_mapping: bool = False
     """Use device zero when an external launcher exposes exactly one GPU per process."""
 
+    bindpcie: bool = False
+    """Restrict the calling thread to allowed CPUs local to its assigned GPU."""
+
+    preprocess_data_on_cpu: bool = False
+    """Initialize data preprocessing with CPU process groups and rank-local data flags."""
+
     distributed_backend: Literal["nccl", "gloo"] = "nccl"
     """Which backend to use for distributed training."""
 
@@ -193,3 +199,7 @@ class DistributedInitConfig:
 
     disable_jit_fuser: bool = False
     """Disable the JIT fuser."""
+
+    def __post_init__(self):
+        if self.preprocess_data_on_cpu:
+            self.distributed_backend = "gloo"

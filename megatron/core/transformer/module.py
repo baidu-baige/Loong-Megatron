@@ -361,6 +361,16 @@ class Float16Module(MegatronModule):
         self.vp_stage = getattr(module, 'vp_stage', None)
         self.pg_collection = getattr(module, 'pg_collection', None)
 
+        patterns = config.use_fp32_dtype_for_param_pattern
+        if isinstance(patterns, str):
+            patterns = [patterns]
+        if patterns:
+            for named_tensors in (module.named_parameters, module.named_buffers):
+                for name, tensor in named_tensors(remove_duplicate=False):
+                    if tensor.is_floating_point() and any(pattern in name for pattern in patterns):
+                        tensor.data = tensor.data.float()
+                        mark_keep_in_fp32(tensor)
+
         if self.fp16:
             self.add_module(
                 'module', convert_module_to_dtype_except_fp32_marked(module, torch.half)

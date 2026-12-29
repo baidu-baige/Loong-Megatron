@@ -1127,10 +1127,30 @@ def num_floating_point_operations(
             linear_flops = 0
             num_standard_attention_layers = num_layers
 
-        if transformer_cfg.multi_latent_attention:
-            assert not group_query_attention
         expanded = 0
-        if transformer_cfg.experimental_attention_variant == "dsa":
+        if (
+            transformer_cfg.multi_latent_attention
+            and transformer_cfg.experimental_attention_variant != "dsv4_hybrid"
+        ):
+            assert not group_query_attention
+        if transformer_cfg.experimental_attention_variant == "dsv4_hybrid":
+            from megatron.core.models.hybrid.hybrid_layer_allocation import Symbols
+
+            ratios = transformer_cfg.csa_compress_ratios
+            valid_ratios = Symbols.DSV4_COMPRESS_RATIO_MAP.values()
+            if ratios is None or len(ratios) != num_layers or any(r not in valid_ratios for r in ratios):
+                raise ValueError(
+                    "DSv4 FLOPs require one supported compression ratio per decoder and MTP layer."
+                )
+            counts = {
+                symbol: ratios.count(ratio)
+                for symbol, ratio in Symbols.DSV4_COMPRESS_RATIO_MAP.items()
+            }
+            expanded = _dsv4_attention_flops(
+                transformer_cfg, counts, total_real_tokens_in_batch, seqlen_squared_sum_in_batch
+            )
+            num_standard_attention_layers = 0
+        elif transformer_cfg.experimental_attention_variant == "dsa":
             from megatron.core.transformer.experimental_attention_variant.dsa import DSAttention
 
             attention_type = DSAttention
@@ -1326,6 +1346,15 @@ def _get_train_full_dataset_sample_count(args, dataset_provider):
     return int(total_num_samples)
 
 
+def _dataset_provider_for_vp_stage(provider, vp_stage):
+    """Bind a virtual stage while preserving the provider's rank participation."""
+    if "vp_stage" not in inspect.signature(provider).parameters:
+        raise ValueError("Virtual pipeline dataset providers must accept vp_stage.")
+    stage_provider = functools.partial(provider, vp_stage=vp_stage)
+    stage_provider.is_distributed = getattr(provider, "is_distributed", False)
+    return stage_provider
+
+
 def pretrain(
     cfg_container: PretrainConfigContainer,
     train_valid_test_dataset_provider,
@@ -1457,6 +1486,19 @@ def pretrain(
         seed_etp_group=getattr(pg_collection, "expt_tp", None),
     )
 
+    if cfg_container.dist.preprocess_data_on_cpu:
+        # Build dataset indices with the training rank layout, without starting
+        # data workers, CUDA warmup, or model and optimizer initialization.
+        if train_valid_test_dataset_provider is None:
+            raise ValueError("CPU preprocessing requires a dataset provider.")
+        vp_size = cfg_container.model.transformer.virtual_pipeline_model_parallel_size
+        for vp_stage in range(vp_size or 1):
+            provider = train_valid_test_dataset_provider
+            if vp_size is not None:
+                provider = _dataset_provider_for_vp_stage(provider, vp_stage)
+            build_train_valid_test_data_loaders(provider)
+        return
+
     timestamp_after_initialize_megatron = time.time()
 
     # Temporary args/config duplication during the training-loop refactor:
@@ -1477,6 +1519,7 @@ def pretrain(
 
     if cfg_container.model.transformer.fine_grained_activation_offloading:
         from megatron.core.pipeline_parallel.utils import set_ideal_affinity_for_current_gpu
+
         set_ideal_affinity_for_current_gpu()
 
 
@@ -1780,15 +1823,8 @@ def pretrain(
                 valid_data_iterator = []
                 test_data_iterator = []
                 for vp_stage in range(len(model)):
-                    dataset_provider_parameters = inspect.signature(train_valid_test_dataset_provider).parameters
-                    assert "vp_stage" in dataset_provider_parameters, \
-                        "vp_stage must be a kwarg in train_valid_test_dataset_provider when using virtual pipeline parallelism"
-                    vp_stage_train_valid_test_dataset_provider = \
-                        functools.partial(train_valid_test_dataset_provider, vp_stage=vp_stage)
-                    if getattr(train_valid_test_dataset_provider, 'is_distributed', False):
-                        vp_stage_train_valid_test_dataset_provider.is_distributed = True
                     iterators = build_train_valid_test_data_iterators(
-                        vp_stage_train_valid_test_dataset_provider,
+                        _dataset_provider_for_vp_stage(train_valid_test_dataset_provider, vp_stage),
                         build_train_dataloader=build_train,
                     )
                     train_data_iterator.append(iterators[0])
@@ -1863,9 +1899,11 @@ def pretrain(
     if wandb_writer:
         # Add job name to the wandb config to make it easier to run more singleton dependency jobs.
         # A relaunch resumes the same wandb run, which may hold an earlier job name.
-        wandb_writer.config.update(
-            {'slurm_job_name': os.getenv("SLURM_JOB_NAME", "N/A")}, allow_val_change=True
-        )
+        job_config = {'slurm_job_name': os.getenv("SLURM_JOB_NAME", "N/A")}
+        if os.environ.get('ENABLE_SWANLAB') == '1':
+            wandb_writer.config.update(job_config)
+        else:
+            wandb_writer.config.update(job_config, allow_val_change=True)
 
     # OTel: megatron.startup deliberately stays open into train() -- its
     # preamble (weight-hash check, sniff test, cuda-graph setup) is init, not
@@ -5966,10 +6004,14 @@ def backfill_consumed_samples_from_iteration():
 
 def broadcast_data_flags(*, do_train, do_valid, do_test):
     """Broadcast rank 0's train/valid/test availability flags into the TrainState."""
+    cpu_preprocess = get_run_config().dist.preprocess_data_on_cpu
     flags = torch.tensor(
-        [int(do_train), int(do_valid), int(do_test)], dtype=torch.long, device='cuda'
+        [int(do_train), int(do_valid), int(do_test)],
+        dtype=torch.long,
+        device='cpu' if cpu_preprocess else 'cuda',
     )
-    torch.distributed.broadcast(flags, 0)
+    if not cpu_preprocess:
+        torch.distributed.broadcast(flags, 0)
 
     train_state = get_train_state()
     train_state.do_train = train_state.do_train or flags[0].item()

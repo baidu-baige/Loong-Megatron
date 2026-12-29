@@ -90,13 +90,11 @@ def initialize_megatron(
     Returns the initialized ProcessGroupCollection, or a callback returning it for lazy
     initialization. Returns None when model-parallel setup is skipped or unavailable.
     """
-    if not allow_no_cuda:
-        # Make sure cuda is available.
+    args = get_args()
+    cfg = get_run_config()
+    if not allow_no_cuda and not cfg.dist.preprocess_data_on_cpu:
         assert torch.cuda.is_available(), "Megatron requires CUDA."
 
-    args = get_args()
-
-    cfg = get_run_config()
     # Resolve runtime config before distributed initialization and RNG setup.
     cfg.finalize()
     # Inference's args-only entrypoints keep their existing input boundary. Training
@@ -121,7 +119,8 @@ def initialize_megatron(
     # set logging level
     setup_logging()
 
-    if training and cfg.checkpoint.async_save and cfg.checkpoint.use_persistent_ckpt_worker:
+    training_services = training and not cfg.dist.preprocess_data_on_cpu
+    if training_services and cfg.checkpoint.async_save and cfg.checkpoint.use_persistent_ckpt_worker:
         init_persistent_async_worker(args.rank, 'forkserver')
 
     # init rerun state
@@ -133,7 +132,7 @@ def initialize_megatron(
             tensor_parallel.get_cuda_rng_tracker().set_states(state_dict['rng_tracker_states'])
 
     args = get_args()
-    if training:
+    if training_services:
         initialize_rerun_state_machine(
             state_save_func=state_save_func,
             state_restore_func=state_restore_func,
@@ -145,7 +144,7 @@ def initialize_megatron(
             result_rejected_tracker_filename=cfg.rerun_state_machine.result_rejected_tracker_filename,
         )
 
-    if model_config.batch_invariant_mode:
+    if model_config.batch_invariant_mode and not cfg.dist.preprocess_data_on_cpu:
         backend = model_config.batch_invariant_backend
         collective = model_config.batch_invariant_collective
         print_rank_0(
@@ -204,6 +203,7 @@ def initialize_megatron(
                 tp_group=seed_tp_group,
                 ep_group=seed_ep_group,
                 etp_group=seed_etp_group,
+                cpu_only=cfg.dist.preprocess_data_on_cpu,
             )
 
         # Setup MoE aux loss scale value.
@@ -211,7 +211,7 @@ def initialize_megatron(
             cfg.model.transformer.num_moe_experts
             if training else args.num_experts
         )
-        if num_experts is not None:
+        if num_experts is not None and not cfg.dist.preprocess_data_on_cpu:
             from megatron.core.transformer.moe.router import MoEAuxLossAutoScaler
 
             MoEAuxLossAutoScaler.set_loss_scale(torch.ones(1, device=torch.cuda.current_device()))
@@ -234,6 +234,9 @@ def initialize_megatron(
     else:
         # Megatron's MPU is the master. Complete initialization right away.
         pg_collection = finish_mpu_init()
+
+        if cfg.dist.preprocess_data_on_cpu:
+            return pg_collection
 
         # Autoresume.
         if training:
@@ -370,8 +373,10 @@ def _initialize_distributed(get_embedding_ranks, get_position_embedding_ranks, s
         # Direct inference/bootstrap callers have not constructed a training model config.
         model_config = cfg.model.transformer if isinstance(cfg, PretrainConfigContainer) else args
 
-    device_count = torch.cuda.device_count()
-    if torch.distributed.is_initialized():
+    cpu_preprocess = cfg.dist.preprocess_data_on_cpu
+    device_count = 0 if cpu_preprocess else torch.cuda.device_count()
+    distributed_initialized = torch.distributed.is_initialized()
+    if distributed_initialized:
 
         print_rank_0("torch distributed is already initialized, skipping initialization ...")
         args.rank = torch.distributed.get_rank()
@@ -389,7 +394,7 @@ def _initialize_distributed(get_embedding_ranks, get_position_embedding_ranks, s
             device_id = None
 
         # Set to non-default stream for cudagraph capturing.
-        if model_config.cuda_graph_impl == "transformer_engine":
+        if not cpu_preprocess and model_config.cuda_graph_impl == "transformer_engine":
             torch.cuda.set_stream(torch.cuda.Stream())
 
         # Set flight recorder env vars if specified.
@@ -460,10 +465,24 @@ def _initialize_distributed(get_embedding_ranks, get_position_embedding_ranks, s
 
             assert_nccl_algo_still_empty()
 
+    if cfg.dist.bindpcie:
+        try:
+            if not device_count:
+                raise RuntimeError("No visible CUDA device for CPU affinity")
+            if distributed_initialized:
+                expected_device = 0 if cfg.dist.external_gpu_device_mapping else cfg.dist.local_rank
+                if torch.cuda.current_device() != expected_device:
+                    raise RuntimeError(f"Initialize CUDA device {expected_device} before binding CPUs")
+            from megatron.core.pipeline_parallel.utils import set_ideal_affinity_for_current_gpu
+
+            set_ideal_affinity_for_current_gpu(restrict_to_allowed_cpus=True)
+        except Exception as exc:
+            logger.warning("Rank %s: --bindpcie failed: %s", args.rank, exc)
+
     # Set the tensor model-parallel, pipeline model-parallel, and
     # data-parallel communicators.
     # (skipped when caller owns model-parallel setup)
-    if device_count > 0 and not skip_model_parallel_init:
+    if (device_count > 0 or cpu_preprocess) and not skip_model_parallel_init:
         if mpu.model_parallel_is_initialized():
             if cfg.dist.create_separate_param_all_gather_groups:
                 raise RuntimeError(
@@ -486,8 +505,10 @@ def _initialize_distributed(get_embedding_ranks, get_position_embedding_ranks, s
                 model_config.tensor_model_parallel_size,
                 model_config.pipeline_model_parallel_size,
                 model_config.virtual_pipeline_model_parallel_size,
-                pipeline_model_parallel_comm_backend=model_config.pipeline_model_parallel_comm_backend,
-                use_sharp=cfg.dist.use_sharp,
+                pipeline_model_parallel_comm_backend=(
+                    None if cpu_preprocess else model_config.pipeline_model_parallel_comm_backend
+                ),
+                use_sharp=cfg.dist.use_sharp and not cpu_preprocess,
                 create_separate_param_all_gather_groups=cfg.dist.create_separate_param_all_gather_groups,
                 gtp_remat_size=model_config.gtp_weight_remat_size,
                 expert_gtp_remat_size=model_config.expert_gtp_weight_remat_size,
@@ -501,13 +522,15 @@ def _initialize_distributed(get_embedding_ranks, get_position_embedding_ranks, s
                 expert_num_distributed_optimizer_instances=expert_num_distributed_optimizer_instances,
                 expert_tensor_parallel_size=model_config.expert_tensor_parallel_size,
                 distributed_timeout_minutes=cfg.dist.distributed_timeout_minutes,
-                nccl_communicator_config_path=cfg.dist.nccl_communicator_config_path,
+                nccl_communicator_config_path=(
+                    None if cpu_preprocess else cfg.dist.nccl_communicator_config_path
+                ),
                 order='tp-cp-ep-dp-pp' if not cfg.dist.use_tp_pp_dp_mapping else 'tp-cp-ep-pp-dp',
                 get_embedding_ranks=get_embedding_ranks,
                 get_position_embedding_ranks=get_position_embedding_ranks,
                 create_gloo_process_groups=cfg.dist.use_gloo_process_groups,
                 high_priority_stream_groups=cfg.dist.high_priority_stream_groups,
-                sharp_enabled_group=cfg.dist.sharp_enabled_group,
+                sharp_enabled_group=None if cpu_preprocess else cfg.dist.sharp_enabled_group,
             )
             print_rank_0(
                 f"> initialized tensor model parallel with size "
@@ -546,6 +569,7 @@ def _set_random_seed(
     etp_group: Optional[torch.distributed.ProcessGroup] = None,
     gtp_remat_group: Optional[torch.distributed.ProcessGroup] = None,
     egtp_remat_group: Optional[torch.distributed.ProcessGroup] = None,
+    cpu_only: bool = False,
 ):
     """Set random seed for reproducability.
 
@@ -563,6 +587,9 @@ def _set_random_seed(
             seed = seed + (10 * dp_rank)
         random.seed(seed)
         np.random.seed(seed)
+        if cpu_only:
+            torch.random.default_generator.manual_seed(seed)
+            return
         torch.manual_seed(seed)
         if torch.cuda.device_count() > 0:
             tp_rank = get_pg_rank(tp_group) if tp_group is not None else None

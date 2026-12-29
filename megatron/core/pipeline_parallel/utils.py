@@ -1,6 +1,7 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
 import logging
+import os
 from abc import ABC, abstractmethod
 from contextlib import contextmanager, nullcontext
 from typing import Callable, Optional
@@ -200,31 +201,57 @@ def make_viewless(e):
     return e
 
 
-def set_ideal_affinity_for_current_gpu():
-    """Set CPU affinity for the current GPU to optimize host-device transfers."""
+def get_schedule_gradient_edge(tensor):
+    """Keep a producer edge alive after the schedule releases its output tensor."""
+    if not isinstance(tensor, torch.Tensor) or not tensor.requires_grad:
+        return None
+    # On PyTorch 2.8 a Python autograd Function can lose its C++ node when its
+    # output is released. A native view owns an edge to it without pinning storage.
+    if isinstance(tensor.grad_fn, torch.autograd.function.BackwardCFunction):
+        tensor = tensor.view_as(tensor)
+    return torch.autograd.graph.get_gradient_edge(tensor)
+
+
+def set_ideal_affinity_for_current_gpu(*, restrict_to_allowed_cpus: bool = False):
+    """Bind the current thread to its GPU's CPUs, optionally respecting its current mask."""
     import uuid
 
     try:
         import cuda.bindings.driver as cuda_driver
         import cuda.bindings.runtime as cuda_runtime
-    except:
+    except ImportError:
         try:
             import cuda.cuda as cuda_driver
             import cuda.cudart as cuda_runtime
-        except:
-            raise RuntimeError("Please install cuda-python to enable GPU affinity setting")
+        except ImportError as exc:
+            raise RuntimeError("Please install cuda-python to enable GPU affinity setting") from exc
     import pynvml
 
-    # Get current CUDA device ID
+    # Query the selected CUDA device by UUID, independently of the launcher visibility order.
     err, device_id = cuda_runtime.cudaGetDevice()
-    assert err == cuda_runtime.cudaError_t.cudaSuccess
-    # Get device UUID
+    if err != cuda_runtime.cudaError_t.cudaSuccess:
+        raise RuntimeError(f"cudaGetDevice failed: {err}")
     err, device_uuid = cuda_driver.cuDeviceGetUuid(device_id)
-    assert err == cuda_driver.CUresult.CUDA_SUCCESS
-    # Set CPU affinity based on GPU's NUMA node
+    if err != cuda_driver.CUresult.CUDA_SUCCESS:
+        raise RuntimeError(f"cuDeviceGetUuid failed for CUDA device {device_id}: {err}")
+    gpu_uuid = "GPU-" + str(uuid.UUID(bytes=device_uuid.bytes))
+
     pynvml.nvmlInit()
-    handle = pynvml.nvmlDeviceGetHandleByUUID("GPU-" + str(uuid.UUID(bytes=device_uuid.bytes)))
-    pynvml.nvmlDeviceSetCpuAffinity(handle)
+    try:
+        handle = pynvml.nvmlDeviceGetHandleByUUID(gpu_uuid)
+        if restrict_to_allowed_cpus:
+            allowed_cpus = os.sched_getaffinity(0)
+            # NVML's affinity mask uses 64-bit words indexed by logical CPU ID.
+            affinity = pynvml.nvmlDeviceGetCpuAffinity(handle, max(allowed_cpus) // 64 + 1)
+            local_cpus = {cpu for cpu in allowed_cpus if affinity[cpu // 64] & (1 << (cpu % 64))}
+            if not local_cpus:
+                raise RuntimeError(f"No allowed CPUs are local to {gpu_uuid}")
+            os.sched_setaffinity(0, local_cpus)
+            logger.info("Bound CPU affinity to %s for %s", sorted(local_cpus), gpu_uuid)
+            return
+        pynvml.nvmlDeviceSetCpuAffinity(handle)
+    finally:
+        pynvml.nvmlShutdown()
 
     log_single_rank(
         logger,
@@ -368,14 +395,7 @@ class ScheduleNode:
                     data = data.detach()
 
             outputs = data if isinstance(data, tuple) else (data,)
-            self._output_edges = tuple(
-                (
-                    torch.autograd.graph.get_gradient_edge(output)
-                    if isinstance(output, torch.Tensor) and output.requires_grad
-                    else None
-                )
-                for output in outputs
-            )
+            self._output_edges = tuple(get_schedule_gradient_edge(output) for output in outputs)
 
         return data
 

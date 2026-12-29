@@ -1415,6 +1415,11 @@ class ColumnParallelLinear(torch.nn.Module):
 
         bias = self.bias if not self.skip_bias_add else None
 
+        if weight.dtype == torch.float32 and getattr(weight, 'keep_in_fp32', False):
+            input_ = input_.float()
+            if bias is not None:
+                bias = bias.float()
+
         if (
             self.allreduce_dgrad
             or self.sequence_parallel

@@ -4,10 +4,7 @@
 import triton
 import triton.language as tl
 
-# Default copy/pop launch sizes for non-Rubin GPUs: elements each program copies
-# per inner-loop iteration, and the maximum number of programs per launch.
-GLOBAL_BLOCK_SIZE = 1024
-GLOBAL_MAX_BLOCKS = 2048
+from . import GLOBAL_BLOCK_SIZE, GLOBAL_MAX_BLOCKS
 
 __all__ = [
     "GLOBAL_BLOCK_SIZE",

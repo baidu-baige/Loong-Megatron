@@ -750,6 +750,37 @@ class FusedCSAIndexerSparseAttnFromTopkFunc(torch.autograd.Function):
         )[: ctx.num_forward_inputs]
 
 
+def reference_packed_indexer_topk(
+    query, key, weights, topk, cu_q, cu_k, ratio, *, q_causal_offsets=None, scale=1.0
+):
+    """Select local compressed-key indices for packed rows without a fused backend."""
+    result = torch.full((query.shape[0], topk), -1, device=query.device, dtype=torch.int32)
+    if topk == 0:
+        return result
+    q_bounds = cu_q.tolist()
+    k_bounds = cu_k.tolist()
+    for segment, (q_start, q_end, k_start, k_end) in enumerate(
+        zip(q_bounds, q_bounds[1:], k_bounds, k_bounds[1:])
+    ):
+        width = min(topk, k_end - k_start)
+        if width <= 0 or q_start == q_end:
+            continue
+        keys = key[k_start:k_end].float()
+        columns = torch.arange(k_end - k_start, device=query.device)
+        offset = 0 if q_causal_offsets is None else q_causal_offsets[segment]
+        for start in range(q_start, q_end, 128):
+            end = min(start + 128, q_end)
+            visible = (torch.arange(start - q_start, end - q_start, device=query.device) + offset + 1) // ratio
+            mask = columns[None, :] < visible[:, None]
+            scores = torch.einsum("qhd,kd->qhk", query[start:end].float(), keys).relu()
+            scores = (scores * (weights[start:end].float() * scale)[..., None]).sum(dim=1)
+            scores = scores.masked_fill(~mask, float("-inf"))
+            indices = scores.argsort(dim=-1, descending=True, stable=True)[:, :width]
+            valid = mask.gather(1, indices)
+            result[start:end, :width] = indices.masked_fill(~valid, -1).to(torch.int32)
+    return result
+
+
 def indexer_topk(
     q,
     k,

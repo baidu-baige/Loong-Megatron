@@ -117,7 +117,7 @@ if HAVE_TE:
         fused_mla_q_rope_backward_mxfp8 = None
     from transformer_engine.common.recipe import Format
     from transformer_engine.pytorch.fp8 import FP8GlobalStateManager
-    from transformer_engine.pytorch.quantized_tensor import QuantizedTensor
+    from transformer_engine.pytorch.tensor import QuantizedTensor
     from transformer_engine.pytorch.tensor.mxfp8_tensor import MXFP8Quantizer
 
     from megatron.core.extensions.transformer_engine import (
@@ -381,29 +381,38 @@ def _is_mxfp8_attention_active() -> bool:
     )
 
 
-def _prepare_mla_core_attention_value(parallel_attention, query, value, packed_seq_params):
-    """Prepare value tensor for MLA core attention THD execution."""
+def _prepare_mla_core_attention_value(
+    parallel_attention, query, value, packed_seq_params, *, allow_explicit_padding=True
+):
+    """Prepare values for attention, leaving the original width for the output projection."""
     orig_v_dim = value.shape[-1] if value is not None else None
     padded_v_dim = orig_v_dim
-    need_v_pad = (
-        packed_seq_params is not None
-        and packed_seq_params.qkv_format == "thd"
-        and parallel_attention.config.experimental_attention_variant is None
-        and value is not None
-        and query.shape[-1] != orig_v_dim
-    )
+    need_v_pad = False
+    if value is not None and parallel_attention.config.experimental_attention_variant is None:
+        if allow_explicit_padding and parallel_attention.config.padding_v_to_qk_dim:
+            need_v_pad = query.shape[-1] > orig_v_dim
+        else:
+            need_v_pad = (
+                packed_seq_params is not None
+                and packed_seq_params.qkv_format == "thd"
+                and query.shape[-1] != orig_v_dim
+            )
     if need_v_pad:
         value = F.pad(value, [0, query.shape[-1] - orig_v_dim])
         padded_v_dim = value.shape[-1]
     return value, need_v_pad, orig_v_dim, padded_v_dim
 
 
-def _trim_mla_core_attention_output(core_attn_out, need_v_pad, orig_v_dim, padded_v_dim):
-    """Trim THD MLA core attention output back to the original V dimension."""
+def _trim_mla_core_attention_output(
+    core_attn_out, need_v_pad, orig_v_dim, padded_v_dim, *, flatten_heads=False
+):
+    """Trim MLA core attention output back to the original V dimension."""
     if need_v_pad:
-        if core_attn_out.ndim == 2:
+        if core_attn_out.ndim == 2 or flatten_heads:
             core_attn_out = core_attn_out.reshape(*core_attn_out.shape[:-1], -1, padded_v_dim)
         core_attn_out = core_attn_out[..., :orig_v_dim]
+        if flatten_heads:
+            core_attn_out = core_attn_out.flatten(-2)
     return core_attn_out
 
 
@@ -489,13 +498,19 @@ class MultiLatentAttention(Attention):
         )
         self.qkv_up_checkpoint = None
 
+        pad_value_heads = (
+            self.config.padding_v_to_qk_dim
+            and self.config.experimental_attention_variant is None
+            and self.q_head_dim > self.config.v_head_dim
+        )
         # Fused MLA Q up-proj+rope+quant via cuDNN gemm_proj_rope_mxfp8.
         # The q_layernorm is absorbed into the fusion so that MXFP8 is produced in one step
         # from the norm's FP32 accumulator, as TELayerNormColumnParallelLinear does; that
         # requires the norm to exist and to be an RMSNorm (because currently it is only
         # tested with DSv3 which uses RMSNorm)
         self._use_fused_q_uproj = (
-            getattr(self.config, "use_fused_mla_q_uproj", False)
+            not pad_value_heads
+            and getattr(self.config, "use_fused_mla_q_uproj", False)
             and FusedMLAQUpProjRopeQuant is not None
             and FusedMLAQUpProjRopeQuant.is_supported()
             and get_pg_size(self.tp_group) == 1
@@ -506,7 +521,8 @@ class MultiLatentAttention(Attention):
         # dimensions it supports; q, k and v then reach the attention pre-quantized, as on the
         # fused Q up-projection path.
         self._use_fused_kv_rope_quant = (
-            getattr(self.config, "use_fused_mla_kv_rope_quant", False)
+            not pad_value_heads
+            and getattr(self.config, "use_fused_mla_kv_rope_quant", False)
             and fused_mla_kv_rope_mxfp8 is not None
             and mxfp8_quantize_only is not None
             and mxfp8_transpose_swizzle is not None
@@ -581,10 +597,12 @@ class MultiLatentAttention(Attention):
             attention_type=self.attention_type,
             softmax_scale=self.softmax_scale,
             k_channels=self.q_head_dim,
-            v_channels=self.config.v_head_dim,
+            v_channels=self.q_head_dim if pad_value_heads else self.config.v_head_dim,
             cp_comm_type=cp_comm_type,
             pg_collection=self.pg_collection,
         )
+        if is_mtp_layer and self.config.experimental_attention_variant == "dsa":
+            self.core_attention.is_mtp_layer = True
 
         # Output.
         self.linear_proj = submodules.linear_proj(
@@ -629,7 +647,7 @@ class MultiLatentAttention(Attention):
         attn_mask_type=None,
         **extra_kwargs,
     ):
-        """Run MLA core attention with the THD value pad/trim workaround."""
+        """Run MLA core attention and restore the value width used by the output projection."""
         value, need_v_pad, orig_v_dim, padded_v_dim = _prepare_mla_core_attention_value(
             self, query, value, packed_seq_params
         )
@@ -662,7 +680,13 @@ class MultiLatentAttention(Attention):
             if orig_v_head_dim is not None:
                 self.core_attention.hidden_size_per_attention_head_v = orig_v_head_dim
 
-        return _trim_mla_core_attention_output(core_attn_out, need_v_pad, orig_v_dim, padded_v_dim)
+        return _trim_mla_core_attention_output(
+            core_attn_out,
+            need_v_pad,
+            orig_v_dim,
+            padded_v_dim,
+            flatten_heads=query.ndim == 4 and core_attn_out.ndim == 3,
+        )
 
     def forward(
         self,
@@ -792,7 +816,7 @@ class MultiLatentAttention(Attention):
                     )
             elif self.cache_mla_latents:
                 value, need_v_pad, orig_v_dim, padded_v_dim = _prepare_mla_core_attention_value(
-                    self, query, value, packed_seq_params
+                    self, query, value, packed_seq_params, allow_explicit_padding=False
                 )
                 # Dynamic batching attention kernel.
                 q, k, v = (query, key, value)

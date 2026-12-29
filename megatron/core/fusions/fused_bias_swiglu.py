@@ -547,6 +547,8 @@ def weighted_bias_swiglu_impl(
     clamp_value=None,
     gate_clamp_scale: Optional[float] = None,
     linear_clamp_scale: Optional[float] = None,
+    *,
+    allow_triton: bool = True,
 ):
     """
     Token-wise-weighted bias swiglu fusion.
@@ -555,6 +557,7 @@ def weighted_bias_swiglu_impl(
         clamp_value (float, optional): Maximum gate value and absolute linear value. When None,
             preserve the legacy unclamped SwiGLU behavior. Mutually exclusive with
             ``gate_clamp_scale``.
+        allow_triton: Allow the Triton kernel when the caller supports its weight gradient.
         gate_clamp_scale (Optional[float]): If set, compute SiTU-GLU instead of SwiGLU: the gate
             becomes ``s_g * tanh(x / s_g) * sigmoid(x)``, bounded by ``s_g``.
         linear_clamp_scale (Optional[float]): If set, also soft-clamp the linear half. Requires
@@ -570,7 +573,7 @@ def weighted_bias_swiglu_impl(
     input = propagate_te_grouped_tensor_marker(input, input.view(-1, ori_shape[-1]))
     if bias is not None:
         raise NotImplementedError("Bias is not supported for weighted swiglu fusion")
-    elif _use_triton_swiglu(input, gate_clamp_scale, linear_clamp_scale):
+    elif allow_triton and _use_triton_swiglu(input, gate_clamp_scale, linear_clamp_scale):
         from megatron.core.fusions.fused_swiglu_triton import TritonWeightedSwiGLUFunction
 
         output = TritonWeightedSwiGLUFunction.apply(input, weights, fp8_input_store, clamp_value)

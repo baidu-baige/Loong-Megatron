@@ -242,7 +242,9 @@ class GPTModelConfig(ModelConfig):
             # `transformer` not yet initialised; store the attribute on self.
             super().__setattr__(name, value)
             return
-        if hasattr(transformer, name):
+        # Model vocabulary describes the embedding shape, even when a custom
+        # transformer also declares its own tokenizer vocabulary.
+        if name not in ("vocab_size", "should_pad_vocab") and hasattr(transformer, name):
             setattr(transformer, name, value)
         else:
             super().__setattr__(name, value)

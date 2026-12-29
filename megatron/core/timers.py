@@ -237,9 +237,25 @@ class Timers:
         self._log_levels = {}
         self._dummy_timer = DummyTimer()
         self._max_log_level = 2
+        self._show_detail_log = False
+        self._detail_timers = {}
+
+    def set_show_detail_log(self, enabled: bool) -> None:
+        """Collect the normally skipped timers during the current measurement window."""
+        self._show_detail_log = enabled
+        if not enabled:
+            self._detail_timers.clear()
+
+    def is_show_detail_log(self) -> bool:
+        """Return whether the detail measurement window is active."""
+        return self._show_detail_log
 
     def __call__(self, name, log_level=None):
         """Call timer with name and log level."""
+        if name in self._detail_timers:
+            timer, level = self._detail_timers[name]
+            assert log_level is None or log_level == level, f"Inconsistent log level for {name}"
+            return timer
         # If the timer has already been set, then check if the log-level
         # is provided, it matches the one that the timer was created with.
         if name in self._timers:
@@ -261,6 +277,10 @@ class Timers:
         # Now if the input log level is larger than the one set for
         # the timers class, just ignore it and return a dummy timer.
         if log_level > self._log_level:
+            if self._show_detail_log:
+                timer = Timer(name)
+                self._detail_timers[name] = (timer, log_level)
+                return timer
             return self._dummy_timer
         # Otherwise, initalize the timer and set the level.
         self._timers[name] = Timer(name)
@@ -309,6 +329,8 @@ class Timers:
                 # issue of different timers having different barrier
                 # groups inside their class.
                 rank_name_to_time[rank, i] = self._timers[name].elapsed(reset=reset)
+            elif name in self._detail_timers:
+                rank_name_to_time[rank, i] = self._detail_timers[name][0].elapsed(reset=reset)
 
         # See the note above for why we are not using gather.
         dist_all_gather_func(rank_name_to_time.view(-1), rank_name_to_time[rank, :].view(-1))
@@ -459,7 +481,7 @@ class Timers:
         barrier: bool = False,
     ):
         """Write timers to a tensorboard writer.
-        Note that we only report maximum time across ranks to tensorboard.
+        Report the minimum and maximum time across ranks, retaining the original maximum key.
 
         Args:
             names (List[str]): Names of the timers to log.
@@ -477,9 +499,14 @@ class Timers:
         assert normalizer > 0.0
         name_to_min_max_time = self._get_global_min_max_time(names, reset, barrier, normalizer)
         if writer is not None:
-            for name in name_to_min_max_time:
-                _, max_time = name_to_min_max_time[name]
+            for name, (min_time, max_time) in name_to_min_max_time.items():
+                values = {
+                    name + '-time': max_time,
+                    name + '-time/min': min_time,
+                    name + '-time/max': max_time,
+                }
                 if isinstance(writer, SummaryWriter) and SummaryWriter is not None:
-                    writer.add_scalar(name + '-time', max_time, iteration)
+                    for key, value in values.items():
+                        writer.add_scalar(key, value, iteration)
                 elif writer == wandb and wandb is not None:
-                    writer.log({name + '-time': max_time}, iteration)
+                    writer.log(values, iteration)
