@@ -40,6 +40,7 @@ from megatron.core.ssm.mamba_layer import MambaLayer
 from megatron.core.tensor_observation import observe_layer_residuals
 from megatron.core.tensor_parallel.random import CheckpointWithoutOutputManager
 from megatron.core.transformer import TransformerConfig
+from megatron.core.transformer.chunkpipe import get_decoder_chunk
 from megatron.core.transformer.cuda_graphs import annotate_first_last_layer
 from megatron.core.transformer.hyper_connection import (
     HyperConnectionModule,
@@ -200,6 +201,21 @@ class HybridStack(MegatronModule):
         self._mhc_block_end_plan: Optional[Tuple[bool, ...]] = None
 
         self.layer_config_list = layer_config_list
+        if self.config.enable_chunkpipe and not is_mtp_layer:
+            if self.config.enable_mhc_connections and self.config.mtp_num_layers:
+                raise ValueError("Hybrid ChunkPipe cannot carry the extra mHC stream for MTP.")
+            if self.config.moe_shortcut_connection:
+                raise ValueError("Hybrid ChunkPipe does not support MoE shortcuts.")
+            layer_types = {type(layer) for layer in layer_config_list}
+            attention = {
+                layer_utils.AttentionLayerConfig,
+                layer_utils.MLALayerConfig,
+                layer_utils.DSALayerConfig,
+            }
+            if layer_types - attention - {layer_utils.MLPLayerConfig, layer_utils.MoELayerConfig}:
+                raise ValueError("Hybrid ChunkPipe requires attention, MLP, or MoE layers.")
+            # A pipeline segment containing only MLPs or experts has no KV state.
+            self.chunkpipe_requires_kv = bool(layer_types & attention)
         self._has_custom_layers = any(
             layer_utils.get_custom_layer_type(layer_config) is not None
             for layer_config in self.layer_config_list
@@ -219,6 +235,10 @@ class HybridStack(MegatronModule):
         )
         self._cp_layout_manager = None
         if self.cp_group.size() > 1:
+            if self.config.enable_chunkpipe and (
+                self.boundary_layout != "zigzag" or any(layout != "zigzag" for layout in self.layer_cp_layouts)
+            ):
+                raise ValueError("Hybrid ChunkPipe requires zigzag CP at every layer and stage boundary.")
             self._cp_layout_manager = ContextParallelLayoutManager(
                 layer_layouts=self.layer_cp_layouts,
                 boundary_layout=self.boundary_layout,
@@ -667,7 +687,7 @@ class HybridStack(MegatronModule):
                 cp_size=runtime_cp_group.size(),
             )
 
-        if not self.pre_process:
+        if not self.pre_process and get_decoder_chunk() is None:
             # See set_input_tensor()
             hidden_states = self.input_tensor
 

@@ -24,6 +24,7 @@ from megatron.core.pipeline_parallel.utils import is_vp_first_stage, is_vp_last_
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.recompute import checkpointed_forward
 from megatron.core.tensor_observation import observe_layer_residuals
+from megatron.core.transformer.chunkpipe import get_decoder_chunk
 from megatron.core.transformer.cuda_graphs import annotate_first_last_layer
 from megatron.core.transformer.enums import InferenceCudaGraphScope, LayerType
 from megatron.core.transformer.hyper_connection import HyperConnectionModule
@@ -536,6 +537,7 @@ class TransformerBlock(GraphableMegatronModule, MegatronModule):
         *,
         inference_params: Optional[BaseInferenceContext] = None,
         dynamic_inference_decode_only: Optional[bool] = None,
+        **layer_kwargs,
     ):
         """
         Perform the forward pass through the transformer block.
@@ -605,7 +607,7 @@ class TransformerBlock(GraphableMegatronModule, MegatronModule):
         if isinstance(hidden_states, WrappedTensor):
             hidden_states = hidden_states.unwrap()
 
-        if not self.pre_process:
+        if not self.pre_process and get_decoder_chunk() is None:
             # See set_input_tensor()
             hidden_states = self.input_tensor
 
@@ -703,6 +705,7 @@ class TransformerBlock(GraphableMegatronModule, MegatronModule):
                     padding_mask=padding_mask,
                     extract_layer_indices=extract_layer_indices,
                     layer_offset=layer_offset,
+                    extra_layer_kwargs=layer_kwargs,
                 )
                 # Handle return value from _checkpointed_forward
                 if len(extract_layer_indices) > 0:
@@ -752,6 +755,7 @@ class TransformerBlock(GraphableMegatronModule, MegatronModule):
                             packed_seq_params=packed_seq_params,
                             sequence_len_offset=sequence_len_offset,
                             padding_mask=padding_mask,
+                            **layer_kwargs,
                             **extra_layer_kwargs,
                         )
                     observe_layer_residuals(layer, residual_accumulator, hidden_states)
@@ -776,7 +780,10 @@ class TransformerBlock(GraphableMegatronModule, MegatronModule):
             )  # [s, b, n*C] -> [s, b, C]
 
         # Final layer norm.
-        if self.final_layernorm is not None:
+        decoder_chunk = get_decoder_chunk()
+        if self.final_layernorm is not None and not (
+            decoder_chunk is not None and decoder_chunk.defer_final_layernorm
+        ):
             hidden_states = apply_module(self.final_layernorm)(cast(Tensor, hidden_states))
             # TENorm produces a "viewed" tensor. This will result in schedule.py's
             # deallocate_output_tensor() throwing an error, so a viewless tensor is

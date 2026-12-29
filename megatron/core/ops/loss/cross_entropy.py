@@ -12,6 +12,27 @@ from megatron.core.transformer.custom_layers.batch_invariant_kernels import (
 from megatron.core.utils import divide, get_pg_rank, get_pg_size
 
 
+@torch.no_grad()
+def vocab_parallel_argmax(
+    vocab_parallel_logits: torch.Tensor, tp_group: torch.distributed.ProcessGroup | None
+) -> torch.Tensor:
+    """Return global argmax IDs from logits sharded across the vocabulary dimension."""
+    tp_size = get_pg_size(tp_group)
+    if tp_size == 1:
+        return vocab_parallel_logits.argmax(dim=-1)
+
+    local_max_vals, local_argmax = vocab_parallel_logits.max(dim=-1)
+    gathered_max_vals = [torch.empty_like(local_max_vals) for _ in range(tp_size)]
+    gathered_argmax = [torch.empty_like(local_argmax) for _ in range(tp_size)]
+    torch.distributed.all_gather(gathered_max_vals, local_max_vals, group=tp_group)
+    torch.distributed.all_gather(gathered_argmax, local_argmax, group=tp_group)
+
+    # argmax picks the first rank on ties, which owns the lower vocabulary IDs.
+    winning_rank = torch.stack(gathered_max_vals).argmax(dim=0)
+    winning_local_argmax = torch.stack(gathered_argmax).gather(0, winning_rank.unsqueeze(0))
+    return winning_rank * vocab_parallel_logits.size(-1) + winning_local_argmax.squeeze(0)
+
+
 class VocabParallelCrossEntropy:
     """
     Computes the Cross Entropy Loss splitting the Vocab size across tensor parallel

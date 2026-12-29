@@ -86,6 +86,12 @@ class TransformerConfig(ModelParallelConfig):
     which serves as an additional training objective.
     """
 
+    mtp_loss_scaling_factor_decay_ratio: float = 1.0
+    """Multiply the base weight of each MTP depth by this ratio raised to its zero-based index."""
+
+    mtp_connection_type: Literal["sequential", "parallel"] = "sequential"
+    """Feed each MTP depth from the previous depth or directly from the main stream."""
+
     mtp_ce_loss_weight: float = 1.0
     """Nonnegative weight of the MTP cross-entropy objective."""
 
@@ -373,6 +379,24 @@ class TransformerConfig(ModelParallelConfig):
 
     experimental_attention_variant_loss_scale_func: Optional[Callable[[torch.Tensor], None]] = None
     """Optional hook for experimental attention variants to receive the main loss scale."""
+
+    enable_chunkpipe: bool = False
+    """Run the GPT decoder on consecutive chunks with differentiable KV prefixes."""
+
+    chunksize: Optional[int] = None
+    """Fixed ChunkPipe chunk size. The last chunk can be shorter."""
+
+    chunk_sizes: Optional[List[int]] = None
+    """Explicit ChunkPipe chunk lengths summing to the input sequence length."""
+
+    chunkpipe_variable_p2p: Literal["shapes", "padded"] = field(default="shapes", kw_only=True)
+    """Transmit native chunk shapes or pad each P2P message to the largest chunk."""
+
+    chunkpipe_streaming_p2p: bool = field(default=False, kw_only=True)
+    """Forward decoder chunks across pipeline stages as each becomes ready."""
+
+    keep_activations_chunks: Optional[int] = None
+    """Number of final chunks to keep without recomputation. None keeps all chunks."""
 
     ####################
     # DSA
@@ -728,6 +752,9 @@ class TransformerConfig(ModelParallelConfig):
     each uniformly divided recompute unit.  When recompute_method is block, recompute_num_layers is
     the number of transformer layers to recompute within each pipeline stage.  Must be None for
     'selective' activation checkpointing."""
+
+    custom_pipeline_recompute_layers: Optional[list[int]] = None
+    """One full-recompute layer count per physical PP rank, applied to each local VPP chunk."""
 
     distribute_saved_activations: Optional[bool] = False
     """If True, distribute recomputed activations across the model parallel group."""
@@ -1113,6 +1140,39 @@ class TransformerConfig(ModelParallelConfig):
     """[Experimental] Force load balancing with random logits for MoE router, supports naive topk 
     and group-limited topk. This is an experimental feature and only for benchmark."""
 
+    moe_router_force_hotspot_ratio: float = 0.0
+    """For benchmarks, bias this fraction of tokens toward experts on EP rank zero."""
+
+    moe_enable_echo: bool = False
+    """Clone overloaded experts on other expert-parallel ranks."""
+
+    moe_num_echo_experts: Optional[int] = None
+    """Number of spare expert slots across the expert-parallel group."""
+
+    moe_echo_expert_dispatcher_type: Literal["alltoall", "hybridep"] = "hybridep"
+    """Transport used to dispatch cloned experts."""
+
+    moe_echo_algorithm: Literal["greedy", "sinkhorn"] = "sinkhorn"
+    """Planner used to select ECHO replica placements."""
+
+    moe_echo_expert_dispatch_overlap: bool = False
+    """Overlap ECHO expert weight exchange with resident expert computation."""
+
+    moe_received_token_capacity: Optional[float] = None
+    """HybridEP receive budget as a multiple of local tokens times router top-k."""
+
+    moe_echo_log_steps: Optional[str] = None
+    """Comma-separated zero-based training iterations for ECHO placement logs."""
+
+    moe_echo_log_layers: Optional[str] = None
+    """Comma-separated transformer layers for ECHO placement logs."""
+
+    moe_echo_log_file: Optional[str] = None
+    """Path for ECHO placement logs."""
+
+    moe_echo_dump_dir: Optional[str] = None
+    """Directory for per-rank ECHO route count samples."""
+
     moe_router_force_biased: Optional[float] = None
     """Apply random expert bias in normal distribution with specified std
     to router logits. Shared seed across all ranks ensures identical bias.
@@ -1206,6 +1266,18 @@ class TransformerConfig(ModelParallelConfig):
 
     moe_per_layer_logging: bool = False
     """Enable per-layer logging for MoE, currently supports auxiliary loss and z loss."""
+
+    enable_moe_mem_monitor: bool = False
+    """Observe dispatched token counts and CUDA allocator peaks during training."""
+
+    print_moe_mem_monitor_interval: int = 100000
+    """Report MoE memory on every Nth training step."""
+
+    moe_mem_monitor_log: Optional[str] = None
+    """Directory for one MoE memory JSONL log per global rank."""
+
+    moe_mem_monitor_force_print_token_threshold: int = 10000000
+    """Also report whenever the local dispatched token count exceeds this threshold."""
 
     moe_expert_capacity_factor: Optional[float] = None
     """moe_expert_capacity_factor (float): The capacity factor for each expert, None means no token
@@ -1992,12 +2064,65 @@ class TransformerConfig(ModelParallelConfig):
             return None
         return math.lcm(self.tensor_model_parallel_size, self.batch_invariant_peer_tp_size)
 
+    def get_recompute_num_layers(self, pp_group=None) -> Optional[int]:
+        """Resolve the recompute count for the block's owning PP group."""
+        if self.custom_pipeline_recompute_layers is None:
+            return self.recompute_num_layers
+        if pp_group is None and self.pipeline_model_parallel_size > 1:
+            raise ValueError("Per-stage recompute requires the owning pipeline process group.")
+        return self.custom_pipeline_recompute_layers[pp_group.rank() if pp_group is not None else 0]
+
     def __post_init__(self):
         """Python dataclass method that is used to modify attributes after initialization.
         See https://docs.python.org/3/library/dataclasses.html#post-init-processing for more
         details.
         """
         super().__post_init__()
+        if self.chunkpipe_variable_p2p not in ("shapes", "padded"):
+            raise ValueError("ChunkPipe P2P mode must be shapes or padded.")
+        if self.chunkpipe_streaming_p2p and (
+            not self.enable_chunkpipe or self.pipeline_model_parallel_size < 2
+        ):
+            raise ValueError("Streaming ChunkPipe requires ChunkPipe and pipeline parallelism.")
+        if self.enable_chunkpipe:
+            if self.chunksize is None and self.chunk_sizes is None:
+                raise ValueError("ChunkPipe requires either chunksize or chunk_sizes.")
+            if self.keep_activations_chunks is not None and self.keep_activations_chunks < 0:
+                raise ValueError("keep_activations_chunks must be non-negative.")
+            for unsupported, description in (
+                (self.use_ring_exchange_p2p, "ring-exchange communication"),
+                (self.mtp_standalone, "standalone MTP pipeline stages"),
+                (
+                    self.context_parallel_size > 1
+                    and (self.attention_cp_layout != "zigzag" or self.experimental_attention_variant is not None),
+                    "context parallelism outside native zigzag attention",
+                ),
+                (self.experimental_attention_variant not in (None, "dsa"), "experimental attention"),
+                (
+                    self.experimental_attention_variant == "dsa"
+                    and (
+                        not self.multi_latent_attention
+                        or self.dsa_kernel_backend not in (None, "none")
+                        or self.dsa_indexer_kpool > 1
+                    ),
+                    "DSA outside the MLA PyTorch backend with unpooled keys",
+                ),
+                (self.window_size is not None, "sliding-window attention"),
+                (self.softmax_type != "vanilla", "nonstandard attention softmax"),
+                (self.apply_query_key_layer_scaling, "query-key layer scaling"),
+                (self.fp8 or self.fp4, "quantized training"),
+                (self.overlap_moe_expert_parallel_comm, "overlapped MoE"),
+                (self.cuda_graph_impl != "none", "CUDA graphs"),
+                (self.recompute_granularity is not None, "transformer recomputation"),
+                (self.moe_z_loss_coeff is not None, "MoE router z-loss"),
+                (self.moe_expert_capacity_factor is not None, "MoE capacity limits"),
+                (self.keep_activations_chunks is not None and
+                 (self.attention_dropout != 0.0 or self.hidden_dropout != 0.0),
+                 "dropout with chunk recomputation"),
+                (self.multi_latent_attention and self.apply_rope_fusion, "fused MLA rotary"),
+            ):
+                if unsupported:
+                    raise ValueError(f"ChunkPipe does not support {description}.")
         if self.rmsnorm_impl not in ("te", "liger"):
             raise ValueError(f"rmsnorm_impl must be 'te' or 'liger', not {self.rmsnorm_impl!r}.")
         for unsupported, requirement in (
@@ -2017,10 +2142,16 @@ class TransformerConfig(ModelParallelConfig):
                 raise ValueError(f"rmsnorm_impl='liger' requires {requirement}.")
         self._validate_cp_layouts()
 
-        for name in ("mtp_ce_loss_weight", "mtp_kl_loss_weight"):
+        for name in ("mtp_ce_loss_weight", "mtp_kl_loss_weight", "mtp_loss_scaling_factor_decay_ratio"):
             value = getattr(self, name)
             if not math.isfinite(value) or value < 0:
                 raise ValueError(f"{name} must be finite and nonnegative")
+        if self.mtp_connection_type not in ("sequential", "parallel"):
+            raise ValueError("MTP connection type must be sequential or parallel.")
+        if self.mtp_connection_type == "parallel" and (
+            self.mtp_hsm or self.overlap_moe_expert_parallel_comm
+        ):
+            raise ValueError("Parallel MTP depths cannot use hidden-state mixing or EP overlap.")
         if not math.isfinite(self.mtp_kd_logit_temperature) or self.mtp_kd_logit_temperature <= 0:
             raise ValueError("MTP KD temperature must be finite and positive")
         if self.mtp_kd_loss_scale is not None and (
@@ -2938,6 +3069,96 @@ class TransformerConfig(ModelParallelConfig):
                 self.num_moe_experts is not None and self.num_moe_experts > 0
             ), "moe_shortcut_parallel requires MoE to be enabled (num_moe_experts > 0)"
 
+        if self.enable_moe_mem_monitor:
+            if self.print_moe_mem_monitor_interval < 1:
+                raise ValueError("MoE memory monitor interval must be positive.")
+            if self.moe_mem_monitor_force_print_token_threshold < 0:
+                raise ValueError("MoE memory monitor token threshold must be nonnegative.")
+            if (
+                self.cuda_graph_impl != "none"
+                or self.moe_megakernel_backend is not None
+                or self.moe_training_matches_inference
+            ):
+                raise ValueError("MoE memory monitoring requires the eager training dispatcher.")
+
+        if not 0.0 <= self.moe_router_force_hotspot_ratio <= 1.0:
+            raise ValueError("MoE router hotspot ratio must be between zero and one.")
+        if self.moe_router_force_hotspot_ratio and (
+            not self.num_moe_experts
+            or self.moe_num_hash_layers
+            or self.moe_router_topk > self.num_moe_experts // self.expert_model_parallel_size
+        ):
+            raise ValueError("MoE router hotspot forcing requires learned routing and enough experts per EP rank.")
+
+        if self.moe_echo_expert_dispatch_overlap and not self.moe_enable_echo:
+            raise ValueError("ECHO weight dispatch overlap requires ECHO routing.")
+        if self.moe_enable_echo:
+            if self.moe_echo_expert_dispatcher_type not in ("alltoall", "hybridep"):
+                raise ValueError("ECHO weight transport must be alltoall or hybridep.")
+            if self.moe_echo_expert_dispatcher_type == "hybridep":
+                from megatron.core.transformer.moe.fused_a2a import HAVE_HYBRIDEP
+
+                if not self.bf16:
+                    raise ValueError("ECHO HybridEP weight dispatch requires BF16 experts.")
+                if not HAVE_HYBRIDEP:
+                    raise ImportError("ECHO HybridEP requires deep_ep.HybridEPBuffer.")
+            if (
+                self.moe_token_dispatcher_type not in ("allgather", "alltoall", "flex")
+                or (
+                    self.moe_token_dispatcher_type == "flex"
+                    and self.moe_flex_dispatcher_backend not in ("deepep", "hybridep")
+                )
+                or self.expert_model_parallel_size < 2
+                or (self.tensor_model_parallel_size > 1 and not self.sequence_parallel)
+                or self.gtp_weight_remat_size != 1
+                or self.expert_gtp_weight_remat_size != 1
+                or not self.num_moe_experts
+            ):
+                raise ValueError(
+                    "ECHO requires allgather, alltoall, or Flex (DeepEP/HybridEP) token dispatch "
+                    "with EP >= 2, sequence parallelism for attention TP, and no GTP weight sharding."
+                )
+            if (
+                not self.moe_num_echo_experts
+                or self.moe_num_echo_experts % self.expert_model_parallel_size
+                or self.moe_num_echo_experts < 0
+            ):
+                raise ValueError("ECHO spare expert count must be a positive multiple of EP size.")
+            if self.moe_echo_algorithm not in ("greedy", "sinkhorn"):
+                raise ValueError("ECHO algorithm must be greedy or sinkhorn.")
+            if self.fp8_param and (
+                self.moe_echo_expert_dispatcher_type != "hybridep"
+                or self.fp8_recipe not in (Fp8Recipe.mxfp8, Fp8Recipe.blockwise)
+            ):
+                raise ValueError("ECHO FP8 parameters require HybridEP with MXFP8 or blockwise FP8.")
+            if (
+                self.fp4 or self.moe_latent_size
+                or self.moe_megakernel_backend
+                or self.moe_virtual_expert_load_balance or self.cuda_graph_impl != "none"
+                or self.delay_wgrad_compute
+                or self.moe_expert_rank_capacity_factor is not None
+                or self.moe_use_grouped_tensor or self.moe_single_grouped_weight
+                or self.moe_paged_stash
+                or self.activation_func_clamp_value is not None
+                or self.activation_func_tanh_clamp_scale is not None
+                or self.glu_linear_offset != 0 or self.moe_mlp_glu_interleave_size
+            ):
+                raise ValueError("ECHO requires eager experts with standard layouts.")
+            if self.fp8 and (
+                not self.bf16 or not self.gradient_accumulation_fusion or not self.moe_grouped_gemm
+            ):
+                raise ValueError(
+                    "ECHO FP8 compute requires BF16 model dtype and fused grouped expert gradients."
+                )
+            if self.moe_echo_expert_dispatch_overlap and self.add_bias_linear:
+                raise ValueError("Disable ECHO weight dispatch overlap when expert bias is enabled.")
+            if self.moe_echo_expert_dispatch_overlap and (
+                self.recompute_granularity == "selective" and "moe_act" in self.recompute_modules
+                or self.fine_grained_activation_offloading
+                and {"expert_fc1", "moe_act"}.intersection(self.offload_modules)
+            ):
+                raise ValueError("ECHO weight overlap cannot offload or replay expert compute activations.")
+
         if self.moe_virtual_expert_load_balance:
             if self.moe_megakernel_backend == "mok":
                 raise ValueError("MOK does not support MoonEP (moe_virtual_expert_load_balance)")
@@ -3247,6 +3468,16 @@ class TransformerConfig(ModelParallelConfig):
                     "moe_expert_capacity_factor must be set to use moe_pad_expert_input_to_capacity"
                 )
 
+        if self.moe_received_token_capacity is not None:
+            if (
+                self.moe_token_dispatcher_type != "flex"
+                or self.moe_flex_dispatcher_backend != "hybridep"
+                or self.moe_received_token_capacity <= 0
+            ):
+                raise ValueError("The receive capacity factor must be positive and requires Flex HybridEP.")
+            if self.moe_expert_rank_capacity_factor is not None or self.moe_pad_expert_input_to_capacity:
+                raise ValueError("Select one of HybridEP receive capacity, rank capacity, and expert drop/pad.")
+
         if self.moe_expert_rank_capacity_factor is not None:
             if self.moe_flex_dispatcher_backend not in ("hybridep", "ncclep"):
                 raise ValueError(
@@ -3280,6 +3511,22 @@ class TransformerConfig(ModelParallelConfig):
                 "CPU offloading does not work when activation recomputation is enabled"
             )
 
+        stage_recompute_counts = self.custom_pipeline_recompute_layers
+        if stage_recompute_counts is not None:
+            if self.recompute_granularity != "full":
+                raise ValueError("Per-stage recompute requires full activation recomputation.")
+            if len(stage_recompute_counts) != self.pipeline_model_parallel_size:
+                raise ValueError("Per-stage recompute requires one count per physical PP rank.")
+            minimum = 1 if self.recompute_method == "uniform" else 0
+            if any(type(count) is not int or count < minimum for count in stage_recompute_counts):
+                raise ValueError(f"Per-stage recompute counts must be integers >= {minimum}.")
+            if (
+                self.recompute_method == "uniform"
+                and self.mtp_num_layers
+                and any(count != 1 for count in stage_recompute_counts)
+            ):
+                raise ValueError("Uniform MTP recompute requires one layer per recompute unit.")
+
         if self.recompute_granularity is not None:
             if self.recompute_granularity not in ["full", "selective"]:
                 raise ValueError(
@@ -3298,7 +3545,11 @@ class TransformerConfig(ModelParallelConfig):
                     'recompute_method must be "block" or "uniform"'
                 )
 
-            if self.recompute_granularity != "selective" and self.recompute_num_layers is None:
+            if (
+                self.recompute_granularity != "selective"
+                and self.recompute_num_layers is None
+                and stage_recompute_counts is None
+            ):
                 raise ValueError(
                     f"When using recompute_granularity: {self.recompute_granularity} "
                     "recompute_num_layers must be between "
@@ -3332,11 +3583,17 @@ class TransformerConfig(ModelParallelConfig):
                 allowed_modules = {
                     "core_attn",
                     "moe_act",
+                    "mlp_act",
                     "layernorm",
                     "mla_up_proj",
                     "mlp",
                     "moe",
                     "shared_experts",
+                    "routed_experts",
+                    "pre_mlp",
+                    "a2a_overlap_attn",
+                    "a2a_overlap_mlp",
+                    "a2a_overlap_post_attn",
                     "gdn",
                     "gdn_norm_out",
                     "gdp_in_proj",
@@ -3353,6 +3610,38 @@ class TransformerConfig(ModelParallelConfig):
                     f"Invalid choices for recompute_modules: {invalid_modules}. "
                     f"Allowed modules are: {allowed_modules}"
                 )
+                modules = set(self.recompute_modules)
+                overlap_regions = {
+                    "a2a_overlap_attn",
+                    "a2a_overlap_post_attn",
+                    "a2a_overlap_mlp",
+                } & modules
+                if overlap_regions and not self.overlap_moe_expert_parallel_comm:
+                    raise ValueError("A2A recompute regions require expert-parallel overlap.")
+                if overlap_regions and self.cuda_graph_impl != "none":
+                    raise ValueError("A2A recompute regions require eager execution.")
+                offloaded = set(self.offload_modules or [])
+                if "a2a_overlap_post_attn" in modules and self.moe_enable_echo:
+                    raise ValueError("Post-attention replay cannot include ECHO rerouting.")
+                if "a2a_overlap_post_attn" in modules and (
+                    self.moe_paged_stash
+                    or self.moe_ncclep_zero_copy
+                    or (self.fine_grained_activation_offloading and "mlp_norm" in offloaded)
+                ):
+                    raise ValueError("Post-attention replay cannot use stateful router input or MLP norm offload.")
+                if (
+                    {"pre_mlp", "a2a_overlap_attn"} & modules
+                    and self.fine_grained_activation_offloading
+                ):
+                    if {"qkv_linear", "core_attn", "attn_proj", "attn_norm"} & offloaded:
+                        raise ValueError("Attention replay cannot offload activations within it.")
+                if {"routed_experts", "a2a_overlap_mlp"} & modules:
+                    if self.moe_ncclep_zero_copy:
+                        raise ValueError("Routed expert replay requires non-zero-copy expert buffers.")
+                    if self.fine_grained_activation_offloading and (
+                        {"moe_act", "expert_fc1", "fused_group_mlp"} & offloaded
+                    ):
+                        raise ValueError("Routed expert replay cannot offload activations within it.")
 
             if "moe_act" in self.recompute_modules and not self.moe_grouped_gemm:
                 raise ValueError(
@@ -3614,12 +3903,28 @@ class TransformerConfig(ModelParallelConfig):
                 "qkv_linear",
                 "gdp_qkv",
                 "shortcut_post_norm",
+                "dispatched_input",
+                "pre_mlp_layernorm_output",
             }
             invalid_modules = set(self.offload_modules) - allowed_modules
             assert not invalid_modules, (
                 f'Invalid choices for offload_modules: {invalid_modules}. '
                 f'Allowed modules are: {allowed_modules}'
             )
+            replay_tensors = {"dispatched_input", "pre_mlp_layernorm_output"} & set(self.offload_modules)
+            if replay_tensors and not (
+                self.overlap_moe_expert_parallel_comm
+                and self.recompute_granularity == "selective"
+                and "a2a_overlap_mlp" in self.recompute_modules
+            ):
+                raise ValueError("MoE input tensor offload requires A2A MLP recompute.")
+            if replay_tensors and self.recompute_modules and "layernorm" in self.recompute_modules:
+                raise ValueError("MoE input tensor offload cannot reuse discarded layernorm outputs.")
+            if (
+                "pre_mlp_layernorm_output" in replay_tensors
+                and "a2a_overlap_post_attn" in self.recompute_modules
+            ):
+                raise ValueError("MLP norm output offload requires the ordinary post-attention path.")
             if "attn_proj" in self.offload_modules and "core_attn" not in self.offload_modules:
                 raise ValueError(
                     "attn_proj cannot be set to offload_modules alone without core_attn "
@@ -3786,6 +4091,8 @@ class TransformerConfig(ModelParallelConfig):
             self.mtp_standalone = self.pipeline_model_parallel_layout.validate_layer_layout(
                 num_layers=self.num_layers, mtp_num_layers=self.mtp_num_layers
             )
+            if self.mtp_connection_type == "parallel" and self.mtp_standalone:
+                raise ValueError("Parallel MTP depths require an integrated MTP stage.")
 
         # Uneven PP
         elif (
@@ -4825,6 +5132,7 @@ class TransformerConfig(ModelParallelConfig):
                 if self.mtp_num_layers and self.recompute_method == "uniform":
                     assert (
                         self.recompute_num_layers == 1
+                        or self.custom_pipeline_recompute_layers is not None
                     ), "recompute_num_layers must be 1 for MTP recompute"
                 # With dropout the forward RNG stream is interleaved across microbatches
                 # in the 1F1B schedule and cannot yet be faithfully replayed.

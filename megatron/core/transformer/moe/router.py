@@ -14,6 +14,11 @@ from megatron.core.inference.utils import InferenceMode
 from megatron.core.jit import jit_fuser
 from megatron.core.packed_seq_params import PackedSeqParams, resolve_cp_group, resolve_tp_cp_group
 from megatron.core.tensor_observation import is_observing_tensor, observe_tensor
+from megatron.core.transformer.chunkpipe import (
+    full_decoder_replay_phase,
+    get_decoder_chunk,
+    should_update_router_state,
+)
 from megatron.core.transformer.custom_layers.batch_invariant_kernels import (
     is_batch_invariant_mode_enabled,
 )
@@ -462,7 +467,7 @@ class TopKRouter(Router):
             # Activation checkpointing runs the original forward under no-grad and its
             # recompute under enable-grad, so this gate records each token exactly once.
             accumulate_histogram = (
-                self.training and torch.is_grad_enabled() and not self.frozen_expert_bias
+                self.training and should_update_router_state() and not self.frozen_expert_bias
             )
             # Match ordinary top-k routing: older TE versions need the unfused path
             # when the dispatcher requests compact expert IDs.
@@ -488,6 +493,7 @@ class TopKRouter(Router):
                 fused=fused,
                 topk_indices=topk_indices,
                 dense_output=dense_output and not fused,
+                training=self.training,
                 qb_histogram=self.qb_histogram if accumulate_histogram else None,
                 qb_bin_bounds=self.qb_bin_bounds if accumulate_histogram else None,
                 # The histogram is only supplied while accumulating, so every pass must
@@ -524,7 +530,7 @@ class TopKRouter(Router):
                 )
         gather_size = gather_group.size() if gather_group is not None else 1
 
-        should_update_beta = self.training and torch.is_grad_enabled()
+        should_update_beta = self.training and should_update_router_state()
 
         with torch.no_grad():
             logits_fp32 = logits.detach().to(dtype=torch.float32)
@@ -598,7 +604,7 @@ class TopKRouter(Router):
         """Return the route-index dtype for Flex backends that consume dense top-k indices."""
         config = self.config
         # Megakernels adapt the boolean routing map independently of native dispatchers.
-        if config.moe_megakernel_backend is not None:
+        if config.moe_megakernel_backend is not None or config.moe_enable_echo:
             return None
         fused_dense_routing = (
             config.moe_token_dispatcher_type == "flex"
@@ -871,21 +877,22 @@ class TopKRouter(Router):
 
         layer_number = self._get_metric_layer_number()
 
-        metric_value = aux_loss / aux_loss_coeff
-        if aux_loss_logging_reduce_groups is not None:
-            metric_value = metric_value.detach().clone()
-            for group in aux_loss_logging_reduce_groups:
-                torch.distributed.all_reduce(metric_value, group=group)
+        if full_decoder_replay_phase() != 2:
+            metric_value = aux_loss / aux_loss_coeff
+            if aux_loss_logging_reduce_groups is not None:
+                metric_value = metric_value.detach().clone()
+                for group in aux_loss_logging_reduce_groups:
+                    torch.distributed.all_reduce(metric_value, group=group)
 
-        get_moe_metrics_tracker().record(
-            aux_loss_name,
-            metric_value,
-            layer_number,
-            num_layers,
-            reduce_group=reduce_group,
-            avg_group=avg_group,
-            needs_dp_avg=needs_dp_avg,
-        )
+            get_moe_metrics_tracker().record(
+                aux_loss_name,
+                metric_value,
+                layer_number,
+                num_layers,
+                reduce_group=reduce_group,
+                avg_group=avg_group,
+                needs_dp_avg=needs_dp_avg,
+            )
         if self.calculate_per_token_loss:
             # Finalize-model-grads divides by the global valid-token count. Weight
             # each aux-loss domain by its exact reduced token count; local_count *
@@ -1023,7 +1030,7 @@ class TopKRouter(Router):
         Update expert bias and tokens_per_expert
         Prevent extra local tokens accumulation on evaluation or activation recomputation
         """
-        if self.enable_expert_bias and torch.is_grad_enabled():
+        if self.enable_expert_bias and should_update_router_state():
             with torch.no_grad():
                 use_dense_indices = routing_map.dtype != torch.bool
                 if padding_mask is not None:
@@ -1217,6 +1224,7 @@ class TopKRouter(Router):
                 router_replay=self.router_replay,
                 topk_indices=topk_indices,
                 dense_output=dense_output and not fused,
+                training=self.training,
             )
             if self.config.moe_virtual_expert_load_balance and fused:
                 # TE returns compact IDs but full-width probabilities; normalize the pair.
@@ -1236,7 +1244,12 @@ class TopKRouter(Router):
         # Reuse the unbiased aux-loss routing calculation for due router diagnostics.
         # Hash assignments come from tid2eid, so learned-routing aux losses do not apply.
         aux_loss_enabled = not self.is_hash_layer and self.is_aux_loss_enabled()
-        apply_aux_loss = torch.is_grad_enabled() and aux_loss_enabled
+        decoder_chunk = get_decoder_chunk()
+        apply_aux_loss = (
+            torch.is_grad_enabled()
+            and aux_loss_enabled
+            and not (decoder_chunk is not None and decoder_chunk.full_decoder_replay)
+        )
         compute_aux_inputs = self.training and (observe_router_diagnostics or apply_aux_loss)
         if compute_aux_inputs:
             score_context = nullcontext() if apply_aux_loss else torch.no_grad()
@@ -1287,7 +1300,11 @@ class TopKRouter(Router):
                     sequence_dim=None,
                     batch_dim=0,
                 )
-            if apply_aux_loss:
+            if apply_aux_loss and decoder_chunk is not None:
+                decoder_chunk.router_inputs[self].append(
+                    (scores_for_aux_loss, routing_map_for_aux_loss, bsz, padding_mask is not None)
+                )
+            elif apply_aux_loss:
                 probs = self._apply_aux_loss(
                     probs,
                     scores_for_aux_loss,
@@ -1390,6 +1407,14 @@ class TopKRouter(Router):
             logits = apply_biased_logits(
                 logits, self.config.moe_router_force_biased, self.layer_number
             )
+
+        if self.config.moe_router_force_hotspot_ratio:
+            num_experts = logits.size(-1)
+            hotspot_logits = logits.reshape(-1, num_experts).clone()
+            count = int(hotspot_logits.size(0) * self.config.moe_router_force_hotspot_ratio)
+            experts_per_rank = num_experts // self.config.expert_model_parallel_size
+            hotspot_logits[:count, :experts_per_rank] += 1e4
+            logits = hotspot_logits.reshape_as(logits)
 
         probs, routing_map = self.routing(
             logits,

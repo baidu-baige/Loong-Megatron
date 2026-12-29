@@ -2,6 +2,7 @@
 
 import logging
 from contextlib import nullcontext
+from functools import partial
 from typing import Any, Callable, Literal, Optional, Sequence
 
 import torch
@@ -24,9 +25,10 @@ from megatron.core.pipeline_parallel.fine_grained_activation_offload import (
 )
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.quantization.utils import get_quant_config_or_none
-from megatron.core.tensor_observation import observe_tensor
+from megatron.core.tensor_observation import is_observing_tensor, observe_tensor
 from megatron.core.tensor_parallel import gather_from_sequence_parallel_region
 from megatron.core.transformer import TransformerConfig
+from megatron.core.transformer.chunkpipe import forward_chunked_decoder
 from megatron.core.transformer.enums import InferenceCudaGraphScope, ModelType
 from megatron.core.transformer.module import GraphableMegatronModule
 from megatron.core.transformer.moe.paged_stash import paged_stash_init_chunk_handler
@@ -166,6 +168,8 @@ class HybridModel(LanguageModule, GraphableMegatronModule):
             decoder, pipeline-split, and MTP configuration sequence. Mutually exclusive with
             ``hybrid_layer_pattern`` and its deprecated alternatives. Defaults to None.
     """
+
+    supports_streaming_chunkpipe = True
 
     def __init__(
         self,
@@ -802,6 +806,7 @@ class HybridModel(LanguageModule, GraphableMegatronModule):
         if (
             self.config.sequence_parallel
             and decoder_input is not None
+            and not self.config.enable_chunkpipe
             and hash_input_ids is not None
             and hash_input_ids.shape[1] != decoder_input.shape[0]
         ):
@@ -903,16 +908,25 @@ class HybridModel(LanguageModule, GraphableMegatronModule):
             if self.config.freeze_base_model_for_mtp and self.training
             else nullcontext()
         )
+        decoder = self.decoder
+        if self.config.enable_chunkpipe:
+            if in_inference_mode or cp_layout_plan is not None:
+                raise ValueError("Hybrid ChunkPipe requires training with a single CP layout.")
+            decoder = partial(forward_chunked_decoder, self.decoder, self.config)
         with backbone_context:
-            decoder_output = self.decoder(
+            decoder_output = decoder(
                 hidden_states=decoder_input,
                 attention_mask=attention_mask,
                 inference_context=inference_context,
                 rotary_pos_emb=decoder_rotary_pos_emb,
                 packed_seq_params=packed_seq_params,
                 padding_mask=padding_mask,
-                padding_mask_by_layout=padding_mask_by_layout,
-                packed_seq_params_by_layout=packed_seq_params_by_layout,
+                # The driver slices boundary metadata per chunk. Full-length
+                # layout views are still needed by the unchunked MTP stack.
+                padding_mask_by_layout=None if self.config.enable_chunkpipe else padding_mask_by_layout,
+                packed_seq_params_by_layout=(
+                    None if self.config.enable_chunkpipe else packed_seq_params_by_layout
+                ),
                 cp_layout_plan=cp_layout_plan,
                 input_ids=hash_input_ids,
             )
@@ -1024,6 +1038,9 @@ class HybridModel(LanguageModule, GraphableMegatronModule):
                         or self.pg_collection.dp_cp
                     ),
                     main_hidden_states=hidden_states,
+                    compute_output_layer_and_language_model_loss=(
+                        self.compute_output_layer_and_language_model_loss
+                    ),
                 )
         # Give callers a post-decoder hook before the default output projection and loss path.
         if output_processor is not None:
@@ -1045,6 +1062,21 @@ class HybridModel(LanguageModule, GraphableMegatronModule):
                 scale_logits=self._scale_logits,
                 config=self.config,
             )
+        if (
+            labels is not None
+            and not in_inference_mode
+            and self.config.cross_entropy_loss_fusion
+            and self.config.cross_entropy_fusion_impl == "linear"
+            and not is_observing_tensor("output_logits")
+        ):
+            return self.compute_output_layer_and_language_model_loss(
+                hidden_states,
+                labels,
+                self.output_layer,
+                output_weight,
+                scale_logits=self._scale_logits,
+            )
+
         sequence_parallel_override = False
         if (
             in_inference_mode

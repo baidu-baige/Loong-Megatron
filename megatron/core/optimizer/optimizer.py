@@ -61,6 +61,17 @@ from .optimizer_config import OptimizerConfig
 logger = getLogger(__name__)
 
 
+def load_optimizer_parameter_state(filename, *, use_mmap=False):
+    """Read legacy parameter state, optionally mapping compatible Torch archives."""
+    if use_mmap:
+        try:
+            return torch.load(filename, mmap=True)
+        except RuntimeError as exc:
+            if "mmap can only be used with files saved with" not in str(exc):
+                raise
+    return torch.load(filename)
+
+
 def _zero_grad_group_helper(
     group: List[torch.nn.Parameter], set_to_none: bool, use_decoupled_grad: bool = False
 ):
@@ -506,6 +517,15 @@ class MegatronOptimizer(ABC):
             cache[grad_norm_group] = bool(flag.item() > 0)
         return cache[grad_norm_group]
 
+    def _compute_grad_norm(self, grads, grad_stats_parallel_group):
+        """Use the same rounding policy for all gradient groups of this optimizer."""
+        return get_grad_norm_fp32(
+            grads,
+            grad_stats_parallel_group=grad_stats_parallel_group,
+            legacy_scalar_grad_norm=self.config.legacy_scalar_grad_norm,
+            fp64_grad_norm=self.config.fp64_grad_norm,
+        )
+
     @torch.no_grad()
     def get_dsa_split_grad_norms(self) -> Tuple[float, float]:
         """Compute pre-clip grad norms for DSA indexer and non-indexer buckets."""
@@ -513,10 +533,10 @@ class MegatronOptimizer(ABC):
         indexer_grads = self._filter_grads_for_norm(indexer_params)
         non_indexer_grads = self._filter_grads_for_norm(non_indexer_params)
         grad_stats_parallel_group = self.get_grad_stats_parallel_group()
-        indexer_grad_norm = get_grad_norm_fp32(
+        indexer_grad_norm = self._compute_grad_norm(
             indexer_grads, grad_stats_parallel_group=grad_stats_parallel_group
         )
-        non_indexer_grad_norm = get_grad_norm_fp32(
+        non_indexer_grad_norm = self._compute_grad_norm(
             non_indexer_grads, grad_stats_parallel_group=grad_stats_parallel_group
         )
         return indexer_grad_norm, non_indexer_grad_norm
@@ -559,7 +579,7 @@ class MegatronOptimizer(ABC):
     def get_grad_norm(self) -> Union[float, torch.Tensor]:
         """Return the gradient norm as a float or a single-element device tensor."""
         grads_for_norm = self.get_grads_for_grad_norm()
-        total_norm = get_grad_norm_fp32(
+        total_norm = self._compute_grad_norm(
             grads_for_norm, grad_stats_parallel_group=self.get_grad_stats_parallel_group()
         )
         return total_norm
@@ -571,7 +591,7 @@ class MegatronOptimizer(ABC):
         for grad_norm_group in SEPARATE_GRAD_NORM_GROUPS:
             if self.has_grad_norm_group(grad_norm_group):
                 grouped_grads = self.get_grads_for_grad_norm(grad_norm_group)
-                group_grad_norm = get_grad_norm_fp32(
+                group_grad_norm = self._compute_grad_norm(
                     grouped_grads, grad_stats_parallel_group=self.get_grad_stats_parallel_group()
                 )
                 self.grad_norms_by_group[grad_norm_group] = group_grad_norm
@@ -2245,7 +2265,7 @@ class ChainedOptimizer(MegatronOptimizer):
             grads_for_norm = []
             for optimizer in self.chained_optimizers:
                 grads_for_norm += optimizer.get_grads_for_grad_norm()
-            grad_norm = get_grad_norm_fp32(
+            grad_norm = self._compute_grad_norm(
                 grads_for_norm, grad_stats_parallel_group=self.get_grad_stats_parallel_group()
             )
         else:
@@ -2278,10 +2298,10 @@ class ChainedOptimizer(MegatronOptimizer):
                 )
                 indexer_grads += optimizer._filter_grads_for_norm(child_indexer_params)
                 non_indexer_grads += optimizer._filter_grads_for_norm(child_non_indexer_params)
-            indexer_grad_norm = get_grad_norm_fp32(
+            indexer_grad_norm = self._compute_grad_norm(
                 indexer_grads, grad_stats_parallel_group=self.get_grad_stats_parallel_group()
             )
-            non_indexer_grad_norm = get_grad_norm_fp32(
+            non_indexer_grad_norm = self._compute_grad_norm(
                 non_indexer_grads, grad_stats_parallel_group=self.get_grad_stats_parallel_group()
             )
         else:
@@ -2349,14 +2369,14 @@ class ChainedOptimizer(MegatronOptimizer):
             grouped_grads = []
             for optimizer in self.chained_optimizers:
                 grouped_grads += optimizer.get_grads_for_grad_norm(grad_norm_group)
-            return get_grad_norm_fp32(
+            return self._compute_grad_norm(
                 grouped_grads, grad_stats_parallel_group=self.get_grad_stats_parallel_group()
             )
         else:
             group_norms = []
             for optimizer in self.chained_optimizers:
                 grouped_grads = optimizer.get_grads_for_grad_norm(grad_norm_group)
-                norm = get_grad_norm_fp32(
+                norm = self._compute_grad_norm(
                     grouped_grads,
                     grad_stats_parallel_group=optimizer.get_grad_stats_parallel_group(),
                 )
@@ -2490,7 +2510,7 @@ class ChainedOptimizer(MegatronOptimizer):
         states = []
         for optimizer in self.chained_optimizers:
             if hasattr(optimizer, 'get_parameter_state_dp_zero'):
-                state_dict = optimizer.get_parameter_state_dp_zero()
+                state_dict = optimizer.get_parameter_state_dp_zero(allow_arena_views=True)
 
                 # Save checkpoint economically, only when DP rank = 0, state dict
                 # needs to be saved.
@@ -2516,13 +2536,18 @@ class ChainedOptimizer(MegatronOptimizer):
             )
             return
         states = None
+        use_mmap = any(
+            getattr(optimizer.config, 'optimizer_cpu_offload_contiguous_state', False)
+            for optimizer in self.chained_optimizers
+            if hasattr(optimizer, 'load_parameter_state_from_dp_zero')
+        )
         for idx, optimizer in enumerate(self.chained_optimizers):
             if not hasattr(optimizer, 'load_parameter_state_from_dp_zero'):
                 continue
 
             # Lazy loading checkpoint, state dict is needed only when DP rank = 0.
             if optimizer.data_parallel_group.rank() == 0 and states is None:
-                states = torch.load(filename)
+                states = load_optimizer_parameter_state(filename, use_mmap=use_mmap)
 
             state_dict = states[idx] if states else None
             optimizer.load_parameter_state_from_dp_zero(

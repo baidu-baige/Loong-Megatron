@@ -27,6 +27,7 @@ from megatron.core.fp8_utils import get_fp8_context
 from megatron.core.inference.utils import InferenceMode
 from megatron.core.inference_params import InferenceParams
 from megatron.core.models.backends import BackendSpecProvider, get_backend
+from megatron.core.ops.loss.cross_entropy import vocab_parallel_argmax
 from megatron.core.ops.mtp_kl_loss import vocab_parallel_kl_div, vocab_parallel_log_normalizer
 from megatron.core.ops.norm.torch_norm import LayerNormBuilder
 from megatron.core.packed_seq_params import PackedSeqParams, resolve_cp_group, resolve_tp_cp_group
@@ -785,29 +786,8 @@ class MTPLossLoggingHelper:
         MTPLossLoggingHelper.clean_metrics_in_tracker()
 
 
-def _vocab_parallel_argmax(
-    vocab_parallel_logits: Tensor, tp_group: torch.distributed.ProcessGroup, tp_size: int
-) -> Tensor:
-    """Return global argmax ids from logits sharded across the vocab dimension."""
-    vocab_shard_size = vocab_parallel_logits.size(-1)
-    local_max_vals, local_argmax = vocab_parallel_logits.max(dim=-1)  # [s, b], [s, b]
-
-    gathered_max_vals = [torch.empty_like(local_max_vals) for _ in range(tp_size)]
-    gathered_argmax = [torch.empty_like(local_argmax) for _ in range(tp_size)]
-    torch.distributed.all_gather(gathered_max_vals, local_max_vals, group=tp_group)
-    torch.distributed.all_gather(gathered_argmax, local_argmax, group=tp_group)
-
-    stacked_max_vals = torch.stack(gathered_max_vals, dim=0)
-    stacked_argmax = torch.stack(gathered_argmax, dim=0)
-    winning_rank = stacked_max_vals.argmax(dim=0)  # [s, b]
-    winning_local_argmax = torch.gather(stacked_argmax, 0, winning_rank.unsqueeze(0)).squeeze(
-        0
-    )  # [s, b]
-    return winning_rank * vocab_shard_size + winning_local_argmax  # [s, b]
-
-
 def _compute_mtp_acceptance_counts(
-    mtp_logits: Tensor,
+    mtp_logits: Optional[Tensor],
     mtp_labels: Tensor,
     loss_mask: Tensor,
     tp_group: Optional[torch.distributed.ProcessGroup] = None,
@@ -815,8 +795,8 @@ def _compute_mtp_acceptance_counts(
 ) -> tuple[Tensor, Tensor]:
     """Compute MTP acceptance correct/total counts.
 
-    ``preds`` is the argmax of ``mtp_logits`` over the full vocabulary, [s, b], when the loss
-    already found it; otherwise it is computed here.
+    ``preds`` is the argmax over the full vocabulary, [s, b], when the loss already found it;
+    otherwise it is computed from ``mtp_logits`` here.
     """
     with torch.no_grad():
         if (
@@ -828,13 +808,9 @@ def _compute_mtp_acceptance_counts(
                 "tp_group must be provided when computing MTP acceptance counts "
                 "from vocab-sharded logits under tensor model parallelism."
             )
-        tp_size = torch.distributed.get_world_size(group=tp_group) if tp_group is not None else 1
-
         if preds is None:
-            if tp_size > 1:
-                preds = _vocab_parallel_argmax(mtp_logits, tp_group, tp_size)
-            else:
-                preds = torch.argmax(mtp_logits, dim=-1)  # [s, b]
+            assert mtp_logits is not None
+            preds = vocab_parallel_argmax(mtp_logits, tp_group)
 
         labels_match = mtp_labels.transpose(0, 1).contiguous()  # [b, s] => [s, b]
         mask_match = loss_mask.transpose(0, 1).contiguous()  # [b, s] => [s, b]
@@ -1144,6 +1120,12 @@ def _roll_mtp_teacher(tensor, cp_group, packed_seq_params, cp_layout):
     return shifted.movedim(-1, 0).contiguous()
 
 
+def get_mtp_loss_scale(config: TransformerConfig, head_index: int) -> float:
+    """Return the auxiliary loss weight for a zero-based MTP depth."""
+    ratio = getattr(config, "mtp_loss_scaling_factor_decay_ratio", 1.0)
+    return config.mtp_loss_scaling_factor * ratio**head_index / config.mtp_num_layers
+
+
 def process_mtp_loss(
     hidden_states: Tensor,
     labels: Tensor,
@@ -1161,6 +1143,8 @@ def process_mtp_loss(
     mtp_input_mask: Optional[Tensor] = None,
     metric_avg_group: Optional[torch.distributed.ProcessGroup] = None,
     main_hidden_states: Optional[Tensor] = None,
+    source_loss_weight: Optional[Union[float, Tensor]] = None,
+    compute_output_layer_and_language_model_loss: Optional[Callable] = None,
 ) -> Tensor:
     """Process Multi-Token Prediction (MTP) loss computation.
 
@@ -1191,6 +1175,10 @@ def process_mtp_loss(
         metric_avg_group (Optional[ProcessGroup]): Group used to average MTP logging metrics.
         main_hidden_states (Optional[Tensor]): Hidden states returned to the main model.
             Defaults to the first chunk of ``hidden_states``.
+        source_loss_weight (optional): Precomputed per-source loss weight for ChunkPipe SFT.
+            A scalar or token-shaped tensor replaces normalization by the MTP token count.
+        compute_output_layer_and_language_model_loss (optional): Chunked projection and CE
+            for a linear-CE head without distillation or logits observation.
 
     Returns:
         Tensor: Main-model hidden states with the MTP loss attached.
@@ -1225,6 +1213,16 @@ def process_mtp_loss(
     mtp_labels = labels.clone()
     if loss_mask is None:
         loss_mask = torch.ones_like(mtp_labels)
+    # Preserve CE-only behavior for config-like callers predating KD options.
+    ce_enabled = getattr(config, "mtp_ce_loss_weight", 1.0) > 0
+    kd_enabled = is_training and getattr(config, "mtp_kl_loss_weight", 0.0) > 0
+    linear_ce = (
+        ce_enabled
+        and getattr(config, "cross_entropy_loss_fusion", False)
+        and config.cross_entropy_fusion_impl == "linear"
+    )
+    if linear_ce and not kd_enabled:
+        loss_mask = loss_mask.masked_fill(mtp_labels == -100, 0)
     if derived_labels_from_input_ids:
         # input_ids has no real token beyond the sequence window, so the last rolled-in
         # label is fabricated (zeroed). Roll loss_mask in lockstep with the
@@ -1244,9 +1242,12 @@ def process_mtp_loss(
     # correctly scaled relative to the main loss gradients in finalize_model_grads.
     original_num_tokens = loss_mask.sum()
     cp_size = cp_group.size() if cp_group is not None else 1
-    # Preserve CE-only behavior for config-like callers predating KD options.
-    ce_enabled = getattr(config, "mtp_ce_loss_weight", 1.0) > 0
-    kd_enabled = is_training and getattr(config, "mtp_kl_loss_weight", 0.0) > 0
+    if source_loss_weight is not None:
+        if config.calculate_per_token_loss or cp_size != 1:
+            raise ValueError("MTP source loss weighting requires CP1 and source-level averaging.")
+        source_loss_weight = torch.as_tensor(source_loss_weight, device=loss_mask.device)
+        if torch.broadcast_shapes(source_loss_weight.shape, loss_mask.shape) != loss_mask.shape:
+            raise ValueError("MTP source loss weight must broadcast to the target shape.")
     if not ce_enabled and not kd_enabled:
         if is_training:
             # HybridModel can return separate main states. Keep all MTP gradient
@@ -1281,6 +1282,12 @@ def process_mtp_loss(
     # LanguageModule's loss can return the argmax of the logits from its cross entropy, which
     # spares the acceptance metric a pass over them.
     loss_returns_argmax = is_training and _accepts_return_argmax(compute_language_model_loss)
+    observe_mtp_logits = is_observing_tensor("mtp_logits")
+    chunked_ce = (
+        compute_output_layer_and_language_model_loss
+        if linear_ce and not kd_enabled and not observe_mtp_logits
+        else None
+    )
     if mtp_input_mask is not None:
         assert mtp_input_mask.shape == loss_mask.shape, (
             f"mtp_input_mask shape {mtp_input_mask.shape} must match "
@@ -1297,30 +1304,49 @@ def process_mtp_loss(
         ``correct``/``total`` are None when not training. All [s, b, v] allocations for
         one head lives here so ``mtp_loss_early_backward`` can run and release it as a unit.
         """
-        mtp_logits, _ = output_layer(head_hidden, weight=output_weight, runtime_gather_output=False)
-        if scale_logits_fn is not None:
-            mtp_logits = scale_logits_fn(mtp_logits)
-        if is_observing_tensor("mtp_logits"):
-            observe_tensor(
-                output_layer,
-                f"mtp_logits.{mtp_layer_number}",
-                "mtp_logits",
-                mtp_logits,
-                tp_shard_dim=-1,
-                sequence_dim=0,
-                batch_dim=1,
-            )
-        mtp_preds = None
+        mtp_logits = mtp_preds = None
         ce_loss = kd_loss = None
-        if ce_enabled:
-            # Native CE may overwrite its input; KD backward needs the original logits.
-            ce_logits = mtp_logits.clone() if kd_enabled else mtp_logits
-            if loss_returns_argmax:
-                ce_loss, mtp_preds = compute_language_model_loss(
-                    head_labels, ce_logits, return_argmax=True
-                )
+        if chunked_ce is not None:
+            result = chunked_ce(
+                head_hidden,
+                head_labels,
+                output_layer,
+                output_weight,
+                scale_logits=scale_logits_fn,
+                return_argmax=is_training,
+            )
+            if is_training:
+                ce_loss, mtp_preds = result
             else:
-                ce_loss = compute_language_model_loss(head_labels, ce_logits)
+                ce_loss = result
+        else:
+            mtp_logits, _ = output_layer(
+                head_hidden, weight=output_weight, runtime_gather_output=False
+            )
+            if scale_logits_fn is not None:
+                mtp_logits = scale_logits_fn(mtp_logits)
+            if observe_mtp_logits:
+                observe_tensor(
+                    output_layer,
+                    f"mtp_logits.{mtp_layer_number}",
+                    "mtp_logits",
+                    mtp_logits,
+                    tp_shard_dim=-1,
+                    sequence_dim=0,
+                    batch_dim=1,
+                )
+            if ce_enabled:
+                # Native CE may overwrite its input; KD backward needs the original logits.
+                ce_logits = mtp_logits.clone() if kd_enabled else mtp_logits
+                if loss_returns_argmax:
+                    ce_loss, mtp_preds = compute_language_model_loss(
+                        head_labels, ce_logits, return_argmax=True
+                    )
+                else:
+                    if is_training and linear_ce and not kd_enabled:
+                        mtp_preds = vocab_parallel_argmax(mtp_logits, tp_group)
+                    ce_loss = compute_language_model_loss(head_labels, ce_logits)
+        if ce_loss is not None:
             ce_loss = layer_loss_mask * ce_loss
         if kd_enabled:
             kd_loss = (
@@ -1344,6 +1370,12 @@ def process_mtp_loss(
             correct, total = _compute_mtp_acceptance_counts(
                 mtp_logits, head_labels, layer_loss_mask, tp_group=tp_group, preds=mtp_preds
             )
+        if source_loss_weight is not None:
+            head_loss = head_loss * source_loss_weight
+            if ce_loss is not None:
+                ce_loss = ce_loss * source_loss_weight
+            if kd_loss is not None:
+                kd_loss = kd_loss * source_loss_weight
         # Only detached scalars escape with the loss, including during early backward.
         return (
             head_loss,
@@ -1456,7 +1488,7 @@ def process_mtp_loss(
                 combined_sum = combined_sum + config.mtp_kl_loss_weight * kd_sum
             mtp_loss_for_log = combined_sum
             ce_loss_for_log = ce_sum if ce_enabled else None
-            if not config.calculate_per_token_loss:
+            if not config.calculate_per_token_loss and source_loss_weight is None:
                 mtp_loss_for_log = (
                     mtp_loss_for_log * (normalization_tokens > 0).to(mtp_loss.dtype) * cp_size
                 ) / safe_normalization_tokens
@@ -1484,8 +1516,10 @@ def process_mtp_loss(
                 MTPLossLoggingHelper.save_kd_loss_to_tracker(
                     kd_sum, num_tokens, mtp_layer_number, config.mtp_num_layers, metric_avg_group
                 )
-        mtp_loss_scale = config.mtp_loss_scaling_factor / config.mtp_num_layers
-        if config.calculate_per_token_loss and getattr(
+        mtp_loss_scale = get_mtp_loss_scale(config, mtp_layer_number)
+        if source_loss_weight is not None:
+            mtp_loss_normalized = mtp_loss_scale * mtp_loss
+        elif config.calculate_per_token_loss and getattr(
             config, "mtp_normalize_loss_by_main_tokens", False
         ):
             # Preserve the loss as a sum. Gradient finalization divides the accumulated main
@@ -1601,19 +1635,32 @@ class MultiTokenPredictionLayer(MegatronModule):
                 "Hybrid MTP requires hybrid_submodules with either mtp_layer_pattern "
                 "or mtp_layer_config_list"
             )
-        if self.config.enable_mhc_connections and (
-            not self.is_hybrid_mtp or hybrid_submodules is None
-        ):
-            raise ValueError(
-                "Multi-token prediction with hyper connections requires the HybridModel "
-                "MTP contract: hybrid layer configuration and hybrid_submodules must be provided."
+        if self.config.enable_mhc_connections and not self.is_hybrid_mtp:
+            from megatron.core.transformer.hyper_connection_transformer_layer import (
+                HyperConnectionTransformerLayer,
             )
+
+            layer_spec = submodules.mtp_model_layer
+            uses_dsv4_transformer_layer = (
+                self.config.experimental_attention_variant == "dsv4_hybrid"
+                and isinstance(layer_spec, ModuleSpec)
+                and isinstance(layer_spec.module, type)
+                and issubclass(layer_spec.module, HyperConnectionTransformerLayer)
+                and submodules.e_proj is not None
+                and submodules.h_proj is not None
+            )
+            if not uses_dsv4_transformer_layer:
+                raise ValueError(
+                    "Multi-token prediction with hyper connections requires the HybridModel "
+                    "MTP contract or a DeepSeek-V4 mHC transformer layer with e_proj and h_proj."
+                )
         self.sequence_parallel = config.sequence_parallel
         self.submodules = submodules
         self.layer_number = layer_number + get_mtp_layer_offset(
             self.config, vp_stage, pp_rank=pg_collection.pp.rank()
         )
         self.vp_stage = vp_stage
+        self.pp_group = pg_collection.pp
         self.cp_group = pg_collection.cp
         self.tp_group = pg_collection.tp if pg_collection is not None else None
         self.mhc_enabled = self.config.enable_mhc_connections
@@ -2302,7 +2349,7 @@ class MultiTokenPredictionLayer(MegatronModule):
             # the input activation of each divided chunk.
             # A method to further reduce memory usage reducing checkpoints.
             assert (
-                self.config.recompute_num_layers == 1
+                self.config.get_recompute_num_layers(self.pp_group) == 1
             ), "recompute_num_layers must be 1 for MTP recompute"
             with outer_quantization_context:
                 outputs = checkpoint_handler()
@@ -2936,6 +2983,8 @@ class MultiTokenPredictionBlock(MegatronModule):
         if self.config.mtp_detach_heads:
             hidden_states = hidden_states.detach()
 
+        parallel_depths = self.config.mtp_connection_type == "parallel"
+        main_mtp_input = hidden_states
         hidden_state_mixing_enabled = self.config.mtp_hsm and self.training
         if hidden_state_mixing_enabled:
             hidden_state_history = [hidden_states]
@@ -2989,6 +3038,8 @@ class MultiTokenPredictionBlock(MegatronModule):
                     rng_tracker_name=self.hidden_state_mixing_rng_tracker_name,
                 )
                 hidden_state_history = list(rolled_older_hidden_states.unbind(0)) + [newest_entry]
+            elif parallel_depths:
+                hidden_states_input = main_mtp_input
             else:
                 hidden_states_input = hidden_states
 

@@ -2311,6 +2311,7 @@ def _add_network_size_args(parser):
         "tp_comm_overlap_disable_fc1",
         "pipeline_dtype",
         "variable_seq_lengths",
+        "custom_pipeline_recompute_layers",
         "batch_p2p_comm",
         "batch_p2p_sync",
         "deallocate_pipeline_outputs",
@@ -2393,6 +2394,11 @@ def _add_network_size_args(parser):
         action=argparse.BooleanOptionalAction,
         default=None,
         help="Exchange pipeline tensor shapes for batches with variable sequence lengths.",
+    )
+    group.add_argument(
+        '--custom-pipeline-recompute-layers',
+        type=lambda value: [int(count) for count in value.split(',')],
+        help="Comma-separated full-recompute layer counts, one per physical pipeline rank.",
     )
     group.add_argument('--encoder-num-layers', type=int, default=None,
                        help='Number of encoder transformer layers.')
@@ -2834,6 +2840,16 @@ def _add_training_args(parser):
                           help='Ratio of optimizer state to offload to CPU')
     group.add_argument('--use-torch-optimizer-for-cpu-offload', action='store_true',
                        help="Use torch.optim.Optimizer instead of Megatron's optimizer in optimizer cpu offload mode.")
+    group.add_argument('--use-deepspeed-cpu-adam', action=argparse.BooleanOptionalAction,
+                       default=True, help="Use DeepSpeed AdamW for CPU offload when available.")
+    group.add_argument('--optimizer-state-placeholder-device', choices=['cpu', 'cuda'],
+                       default='cpu', help="Device for temporary optimizer state during load.")
+    group.add_argument('--optimizer-offload-grad-streaming', action='store_true',
+                       help="Transfer CPU optimizer gradients in bounded batches.")
+    group.add_argument('--optimizer-offload-grad-streaming-bucket-mb', type=int, default=4096,
+                       help="CPU optimizer gradient transfer batch size in MiB.")
+    group.add_argument('--optimizer-cpu-offload-contiguous-state', action='store_true',
+                       help="Store fully offloaded Adam parameters and states contiguously.")
     group.add_argument('--overlap-cpu-optimizer-d2h-h2d', action='store_true', default=False,
                        help='Overlap CPU optimizer step, gradients D2H and updated parameters H2D.')
     group.add_argument('--dump-param-to-param-group-map', type=str, default=None,
@@ -3018,6 +3034,8 @@ def _add_distributed_args(parser):
                        help='Number of buckets for data-parallel communication')
     group.add_argument('--ddp-bucket-size', type=int, default=None,
                        help='Bucket size for data-parallel communication')
+    group.add_argument('--force-turn-on-bucketing', action='store_true',
+                       help='Preserve DDP bucket sizes on every pipeline stage.')
     group.add_argument('--ddp-pad-buckets-for-high-nccl-busbw', action='store_true',
                        default=False, help='If set, make sure the bucket size is divisible by a large power '
                        'of 2 (2^16) to ensure NCCL collectives have high bus bandwidth at large DP counts, '

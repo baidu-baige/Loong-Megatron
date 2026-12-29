@@ -11,6 +11,7 @@ from typing import Any, Optional, Tuple
 
 import torch
 from torch import Tensor
+from torch.utils.checkpoint import checkpoint
 
 from megatron.core.ops.attention.csa.output_rope import (
     OutputRopeParams,
@@ -750,6 +751,77 @@ class FusedCSAIndexerSparseAttnFromTopkFunc(torch.autograd.Function):
         )[: ctx.num_forward_inputs]
 
 
+def packed_reference_indexer_loss(
+    query, kv_full, sink, window, q_index, k_index, weights, selected, compressed_kv,
+    softmax_scale, indexer_scale, loss_coeff, loss_divisor, *, dense_layout, q_padding_mask,
+):
+    """Compute the packed CSA auxiliary loss without cuDNN and keep CP gather autograd."""
+    from .. import dsa_masking
+    from ..csa import _compute_unfused_csa_non_compressed_lse
+    from ..dsa import _compute_indexer_teacher_probabilities, _normalize_indexer_teacher_target
+
+    # With sparse supervision selected already addresses rank-major keys.
+    # For dense supervision enumerate causally visible compressed keys per row.
+    if dense_layout is not None:
+        (cu_q, cu_k, offsets), seq_to_rank_row, ratio, width = dense_layout
+        if width:
+            rows = torch.arange(query.shape[0], device=query.device, dtype=cu_q.dtype)
+            segments = torch.bucketize(rows, cu_q[1:], right=True).clamp_max(cu_q.numel() - 2)
+            counts = packed_layout.build_seq_lens(cu_q, cu_k, query.shape[0], ratio, offsets)
+            counts = counts.masked_fill(rows >= cu_q[-2], 0)
+            columns = torch.arange(width, device=query.device)
+        else:
+            return (q_index.sum() + k_index.sum() + weights.sum()) * 0.0
+    else:
+        width = selected.shape[-1]
+
+    window_lse = _compute_unfused_csa_non_compressed_lse(
+        query.unsqueeze(1), kv_full.unsqueeze(1), sink, window.unsqueeze(0), softmax_scale,
+        chunk_size=128,
+    )
+
+    def chunk_loss(q, q_idx, k_idx, w, rows_selected, lse):
+        safe = rows_selected.clamp_min(0).long()
+        valid = rows_selected >= 0
+        with torch.no_grad():
+            chosen_kv = compressed_kv.detach()[safe].float()
+            scores = torch.einsum("rhd,rkd->hrk", q.float(), chosen_kv) * softmax_scale
+            target = _compute_indexer_teacher_probabilities(
+                scores.unsqueeze(0), valid.unsqueeze(0), lse
+            ).sum(dim=1).squeeze(0)
+            target = _normalize_indexer_teacher_target(target, lse)
+        chosen_k = k_idx[safe].float()
+        logits = torch.einsum("rhd,rkd->rhk", q_idx.float(), chosen_k).relu()
+        logits = (logits * (w.float() * indexer_scale).unsqueeze(-1)).sum(dim=1)
+        predict = dsa_masking.masked_softmax(logits, valid, dim=-1)
+        return csa_indexer_loss_kernels.sparse_kl_loss(
+            target, predict, rows_selected, loss_coeff, calculate_per_token_loss=True,
+            loss_divisor=loss_divisor,
+        )
+
+    # Bound the selected KV materialization and recompute indexer scores in backward.
+    rows_per_chunk = min(128, max(1, (8 * 1024**2) // (width * query.shape[-1] * 4)))
+    partial_losses = []
+    for start in range(0, query.shape[0], rows_per_chunk):
+        end = start + rows_per_chunk
+        if dense_layout is None:
+            indices = selected[start:end]
+        else:
+            logical = cu_k[segments[start:end], None] + columns
+            indices = seq_to_rank_row[logical.clamp_max(seq_to_rank_row.numel() - 1).long()]
+            indices = indices.masked_fill(columns >= counts[start:end, None], -1)
+        if q_padding_mask is not None:
+            indices = indices.masked_fill(q_padding_mask[start:end, None], -1)
+        partial_losses.append(
+            checkpoint(
+                chunk_loss, query[start:end].detach(), q_index[start:end], k_index,
+                weights[start:end], indices, window_lse[..., start:end], use_reentrant=False,
+            )
+        )
+    return torch.stack(partial_losses).sum()
+
+
+@torch.no_grad()
 def reference_packed_indexer_topk(
     query, key, weights, topk, cu_q, cu_k, ratio, *, q_causal_offsets=None, scale=1.0
 ):

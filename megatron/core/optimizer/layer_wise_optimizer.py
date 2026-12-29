@@ -26,7 +26,7 @@ from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.utils import get_model_config, get_pg_rank, get_pg_size, log_single_rank
 
 from ..fp8_utils import is_blockwise_float8tensor, is_mxfp8tensor
-from .clip_grads import count_zeros_fp32, get_grad_norm_fp32
+from .clip_grads import count_zeros_fp32
 from .optimizer import (
     ChainedOptimizer,
     Float16OptimizerWithFloat16Params,
@@ -1303,7 +1303,7 @@ class LayerWiseDistributedOptimizer(ChainedOptimizer):
         grads_for_norm = []
         for optimizer in self.chained_optimizers:
             grads_for_norm += optimizer.get_grads_for_grad_norm()
-        grad_norm = get_grad_norm_fp32(
+        grad_norm = self._compute_grad_norm(
             grads_for_norm, grad_stats_parallel_group=self.grad_stats_parallel_group
         )
         return grad_norm
@@ -1340,7 +1340,7 @@ class LayerWiseDistributedOptimizer(ChainedOptimizer):
         grads_for_norm = []
         for optimizer in self.chained_optimizers:
             grads_for_norm += optimizer.get_grads_for_grad_norm(grad_norm_group)
-        grad_norm = get_grad_norm_fp32(
+        grad_norm = self._compute_grad_norm(
             grads_for_norm, grad_stats_parallel_group=self.grad_stats_parallel_group
         )
         return grad_norm

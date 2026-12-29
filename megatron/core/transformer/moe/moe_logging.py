@@ -21,13 +21,82 @@ Usage:
     )
 """
 
+import json
+import logging
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Dict, List, Optional, Union
 
 import torch
 
 from megatron.core import parallel_state
+from megatron.core._rank_utils import safe_get_rank
 from megatron.core.process_groups_config import ProcessGroupCollection
+from megatron.core.rerun_state_machine import get_rerun_training_step
+from megatron.core.utils import get_pg_rank
+
+logger = logging.getLogger(__name__)
+
+
+class MoEMemoryMonitor:
+    """Read allocator peaks and resident dispatcher counts before the expert MLP."""
+
+    def __init__(self, config, pg_collection: ProcessGroupCollection):
+        self.interval = config.print_moe_mem_monitor_interval
+        self.threshold = config.moe_mem_monitor_force_print_token_threshold
+        self.directory = Path(config.moe_mem_monitor_log) if config.moe_mem_monitor_log else None
+        self.tp_rank = get_pg_rank(pg_collection.tp)
+        pp_group = getattr(pg_collection, "pp", None)
+        self.pp_rank = (
+            get_pg_rank(pp_group) if pp_group is not None or config.pipeline_model_parallel_size == 1
+            else None
+        )
+        self.ep_rank = get_pg_rank(pg_collection.ep)
+        self.dispatch_index = 0
+        self.max_dispatcher_tokens = 0
+
+    def record(self, layer, is_mtp_layer, device, tokens_per_expert):
+        """Record the local device's peaks without resetting allocator statistics."""
+        if torch.cuda.is_current_stream_capturing():
+            return
+        self.dispatch_index += 1
+        step = get_rerun_training_step()
+        dispatcher_tokens = int(tokens_per_expert.sum().item())
+        self.max_dispatcher_tokens = max(dispatcher_tokens, self.max_dispatcher_tokens)
+        periodic = (step or self.dispatch_index) % self.interval == 0
+        forced = dispatcher_tokens > self.threshold
+        if not (periodic or forced):
+            return
+
+        rank = safe_get_rank()
+        stats = {
+            "step": step,
+            "layer": layer,
+            "is_mtp_layer": is_mtp_layer,
+            "rank": rank,
+            "tp_rank": self.tp_rank,
+            "pp_rank": self.pp_rank,
+            "ep_rank": self.ep_rank,
+            "dispatch_index": self.dispatch_index,
+            "device": str(device),
+            "dispatcher_tokens": dispatcher_tokens,
+            "max_dispatcher_tokens": self.max_dispatcher_tokens,
+            "max_mem_allocated": torch.cuda.max_memory_allocated(device),
+            "max_mem_reserved": torch.cuda.max_memory_reserved(device),
+            "threshold_exceeded": forced,
+        }
+        message = json.dumps(stats)
+        if forced:
+            logger.warning("MoE dispatched tokens exceeded threshold %s: %s", self.threshold, message)
+        elif self.directory is None:
+            logger.info("MoE memory: %s", message)
+        if self.directory is not None:
+            try:
+                self.directory.mkdir(parents=True, exist_ok=True)
+                with (self.directory / f"rank{rank}.jsonl").open("a", encoding="utf-8") as stream:
+                    stream.write(message + "\n")
+            except OSError as exc:
+                logger.warning("MoE memory monitor on rank %s could not write: %s", rank, exc)
 
 
 @dataclass

@@ -584,6 +584,7 @@ class DSGQACoreAttention(MegatronModule):
             "remains available for DSA over MLA."
         )
         self.layer_number = layer_number
+        self.loss_layer_number = layer_number
         self.indexer = build_module(submodules.indexer, config=config, pg_collection=pg_collection)
         self.dense_core_attention = None
         if (
@@ -700,7 +701,7 @@ class DSGQACoreAttention(MegatronModule):
                 DSAIndexerLossLoggingHelper.save_loss_to_tracker(
                     loss=indexer_loss,
                     raw_loss=indexer_loss / indexer_loss_coeff,
-                    layer_number=self.layer_number,
+                    layer_number=self.loss_layer_number,
                     num_layers=self.config.num_layers,
                 )
             output = unfused_grouped_dsa_fn(
@@ -863,7 +864,7 @@ class DSGQACoreAttention(MegatronModule):
             DSAIndexerLossLoggingHelper.save_loss_to_tracker(
                 loss=indexer_loss,
                 raw_loss=indexer_loss / indexer_loss_coeff,
-                layer_number=self.layer_number,
+                layer_number=self.loss_layer_number,
                 num_layers=self.config.num_layers,
             )
             return DSAIndexerLossAutoScaler.apply(output, indexer_loss)
@@ -927,7 +928,7 @@ class DSGQACoreAttention(MegatronModule):
         DSAIndexerLossLoggingHelper.save_loss_to_tracker(
             loss=indexer_loss,
             raw_loss=indexer_loss / indexer_loss_coeff,
-            layer_number=self.layer_number,
+            layer_number=self.loss_layer_number,
             num_layers=self.config.num_layers,
         )
         return DSAIndexerLossAutoScaler.apply(output, indexer_loss)
@@ -936,9 +937,10 @@ class DSGQACoreAttention(MegatronModule):
 class DSGroupedSelfAttention(SelfAttention):
     """Self-attention that swaps in token-level DSA for grouped-query attention."""
 
-    # The DSA core attention and its indexer are declared in dsa_layer_specs.py rather than
-    # assembled here, so the composition is readable from the spec alone. This class adds only
-    # the indexer's extra forward inputs; construction is SelfAttention's unchanged.
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        if self.is_mtp_layer:
+            self.core_attention.loss_layer_number += self.config.num_layers
 
     def _use_indexer_rope(
         self, rotary_pos_emb, rotary_pos_cos, rotary_pos_sin, rotary_pos_cos_sin

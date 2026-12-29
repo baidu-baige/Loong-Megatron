@@ -29,6 +29,7 @@ from megatron.core.process_groups_config import (
     warn_global_process_group_fallback,
 )
 from megatron.core.tensor_parallel.mappings import all_gather_last_dim_from_tensor_parallel_region
+from megatron.core.transformer.chunkpipe import get_decoder_chunk, packed_mtp_attention
 from megatron.core.transformer.identity_op import IdentityOp
 from megatron.core.transformer.module import MegatronModule, TwoStageAttentionLayer
 from megatron.core.transformer.spec_utils import ModuleSpec, build_module
@@ -1801,7 +1802,30 @@ class Attention(MegatronModule, TwoStageAttentionLayer, ABC):
         core_attn_manager = off_interface(
             self.offload_core_attention and self.training, query, "core_attn"
         )
-        if self.checkpoint_core_attention and self.training:
+        decoder_chunk = get_decoder_chunk()
+        if decoder_chunk is not None:
+            with core_attn_manager as query:
+                if self.attention_type != "self" or attention_bias is not None:
+                    raise ValueError("ChunkPipe requires causal self-attention without additive bias.")
+                core_attn_out = decoder_chunk.attend(self, query, key, value, attention_mask)
+            # Later chunks still read this prefix. Do not release its K/V storage.
+            core_attn_out = core_attn_manager.group_offload(core_attn_out)
+        elif (
+            self.config.enable_chunkpipe
+            and self.is_mtp_layer
+            and query.dtype == torch.float32
+            and packed_seq_params is not None
+            and packed_seq_params.qkv_format == "thd"
+            and self.attention_type == "self"
+            and attention_bias is None
+            and not core_attention_extra_kwargs
+        ):
+            with core_attn_manager as query:
+                core_attn_out = packed_mtp_attention(
+                    self, query, key, value, packed_seq_params, attention_mask
+                )
+            core_attn_out = core_attn_manager.group_offload(core_attn_out)
+        elif self.checkpoint_core_attention and self.training:
             # Upstream _checkpointed_attention_forward now threads tensor-valued
             # core-attention kwargs (e.g. DSA's x/qr) through the checkpoint, so the
             # variant no longer has to opt out of checkpointing.
