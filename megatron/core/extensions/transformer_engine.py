@@ -1389,6 +1389,251 @@ def _accumulate_delayed_wgrad(module, backward_dw):
                 param.grad = grad
 
 
+_CHUNKPIPE_TE_ROW_ALIGNMENT = 256
+
+
+def _chunkpipe_te_row_alignment(chunk) -> int:
+    sequence_length = getattr(chunk, "sequence_length", 0)
+    if sequence_length >= 512:
+        # cuBLASLt selects M-dependent reduction kernels. Matching the full
+        # sequence is the smallest bucket that preserves both forward values
+        # and the input-gradient accumulation order.
+        return sequence_length
+    return _CHUNKPIPE_TE_ROW_ALIGNMENT
+
+
+def _align_chunkpipe_projection_input(
+    x: torch.Tensor, module: "TELinear | TELayerNormColumnParallelLinear"
+) -> tuple[torch.Tensor, int, int, object] | None:
+    """Give ChunkPipe projections the same row-count bucket as the full sequence."""
+    config = module.config
+    if (
+        not getattr(config, "enable_chunkpipe", False)
+        or getattr(config, "sequence_parallel", False)
+        or getattr(config, "context_parallel_size", 1) != 1
+        or getattr(config, "fp8", None) is not None
+        or getattr(config, "fp4", None) is not None
+        or (
+            getattr(config, "multi_latent_attention", False)
+            and getattr(config, "experimental_attention_variant", None) is None
+        )
+        or getattr(module, "te_quant_params", None) is not None
+        or not x.is_cuda
+        or x.ndim < 2
+        or x.dtype not in (torch.bfloat16, torch.float16, torch.float32)
+        or getattr(module, "weight", None) is None
+        or module.weight.dtype != x.dtype
+    ):
+        return None
+
+    # Import lazily to keep the low-level TE extension independent of the
+    # higher-level chunk context during module initialization.
+    from megatron.core.transformer.chunkpipe import get_decoder_chunk
+
+    chunk = get_decoder_chunk()
+    if chunk is None:
+        return None
+    forward_id = getattr(chunk, "projection_forward_id", None)
+    rows = x.shape[0]
+    aligned_rows = rows + (-rows) % _chunkpipe_te_row_alignment(chunk)
+    if aligned_rows == rows:
+        return x, rows, rows, forward_id
+    align = x.new_zeros((aligned_rows - rows, *x.shape[1:]))
+    return torch.cat((x, align), dim=0), rows, aligned_rows, forward_id
+
+
+def _can_recompute_chunkpipe_wgrad(
+    module: "TELinear | TELayerNormColumnParallelLinear", aligned
+) -> bool:
+    chunk = None
+    if aligned is not None:
+        from megatron.core.transformer.chunkpipe import get_decoder_chunk
+
+        chunk = get_decoder_chunk()
+    config = module.config
+    return (
+        aligned is not None
+        and chunk is not None
+        and getattr(chunk, "projection_context", None) is not None
+        and torch.is_grad_enabled()
+        and not chunk.checkpointed
+        and not getattr(config, "delay_wgrad_compute", False)
+        and not getattr(config, "tp_comm_overlap", False)
+        and not (
+            getattr(config, "multi_latent_attention", False)
+            and getattr(config, "experimental_attention_variant", None) is None
+        )
+        and any(parameter.requires_grad for parameter in module.parameters())
+    )
+
+
+class _ChunkPipeProjection(torch.autograd.Function):
+    """Propagate chunk dX while accumulating the weight gradient over the full input."""
+
+    @staticmethod
+    def _parameter_grads(group, module, parameters):
+        full_input = torch.cat(tuple(call.call_input for call in group), dim=0)
+        full_grad_output = torch.cat(tuple(call.grad_output for call in group), dim=0)
+        source_ids = None
+        if all(call.source_ids is not None for call in group):
+            source_ids = torch.cat(tuple(call.source_ids for call in group), dim=0)
+
+        def gradient_for(indexes):
+            call_input = full_input.index_select(0, indexes)
+            grad_output = full_grad_output.index_select(0, indexes)
+            output = module._chunkpipe_raw_forward(call_input, None)
+            main_output = output[0] if isinstance(output, tuple) else output
+            return torch.autograd.grad(
+                main_output,
+                parameters,
+                grad_output,
+                allow_unused=True,
+            )
+
+        # Packed SFT is compared with one model call per source document. A
+        # full packed GEMM has a different BF16 reduction order, so recompute
+        # each source's wgrad separately and accumulate in the same order.
+        if source_ids is not None:
+            partitions = [
+                torch.nonzero(source_ids == source, as_tuple=False).flatten()
+                for source in torch.unique(source_ids, sorted=True).tolist()
+            ]
+        else:
+            partitions = [torch.arange(full_input.shape[0], device=full_input.device)]
+
+        accumulated = [None] * len(parameters)
+        for indexes in partitions:
+            if indexes.numel() == 0:
+                continue
+            for parameter_index, gradient in enumerate(gradient_for(indexes)):
+                if gradient is not None:
+                    previous = accumulated[parameter_index]
+                    accumulated[parameter_index] = (
+                        gradient if previous is None else previous + gradient
+                    )
+
+        if group[0].returns_bias and group[0].grad_bias is not None:
+            bias = getattr(module, "bias", None)
+            if bias is not None:
+                full_grad_bias = torch.cat(
+                    tuple(call.grad_bias for call in group), dim=0
+                )
+                bias_gradient = None
+                for indexes in partitions:
+                    if indexes.numel() == 0:
+                        continue
+                    selected = full_grad_bias.index_select(0, indexes).float()
+                    reduced = selected.sum(
+                        dim=tuple(range(selected.ndim - 1))
+                    ).to(bias.dtype)
+                    bias_gradient = (
+                        reduced if bias_gradient is None else bias_gradient + reduced
+                    )
+                for parameter_index, parameter in enumerate(parameters):
+                    if parameter is bias:
+                        previous = accumulated[parameter_index]
+                        accumulated[parameter_index] = (
+                            bias_gradient
+                            if previous is None
+                            else previous + bias_gradient
+                        )
+        return tuple(accumulated)
+
+    @staticmethod
+    def forward(ctx, module, x, is_first_microbatch, *parameters):
+        from megatron.core.transformer.chunkpipe import get_decoder_chunk
+
+        chunk = get_decoder_chunk()
+        rows = x.shape[0]
+        aligned_rows = rows + (-rows) % _chunkpipe_te_row_alignment(chunk)
+        padded_x = x
+        if aligned_rows != rows:
+            padded_x = torch.cat(
+                (x, x.new_zeros((aligned_rows - rows, *x.shape[1:]))), dim=0
+            )
+        ctx.module = module
+        ctx.context = chunk.projection_context
+        ctx.rows = rows
+        ctx.parameters = parameters
+        result = module._chunkpipe_raw_forward(padded_x, is_first_microbatch)
+        ctx.slot = chunk.projection_context.register(
+            module,
+            x,
+            parameters,
+            returns_bias=isinstance(result, tuple),
+            chunk=chunk,
+        )
+        ctx.save_for_backward(padded_x)
+        if isinstance(result, tuple):
+            output, *other_outputs = result
+            output = output[:rows]
+            # Return a row-wise bias view so the residual backward keeps its
+            # per-row gradients until all chunks can reduce a logical source
+            # together, matching the unchunked call's BF16 bias sum.
+            others = []
+            for item in other_outputs:
+                if torch.is_tensor(item):
+                    try:
+                        item = item.expand_as(output).clone()
+                    except RuntimeError:
+                        item = item.clone()
+                others.append(item)
+            return (output, *others)
+        return result[:rows]
+
+    @staticmethod
+    def backward(ctx, *grad_outputs):
+        grad_output = grad_outputs[0]
+        (padded_x,) = ctx.saved_tensors
+        module = ctx.module
+        with torch.enable_grad():
+            local_x = padded_x.detach().requires_grad_(True)
+            local_output = module._chunkpipe_raw_forward(local_x, None)
+            local_main_output = (
+                local_output[0] if isinstance(local_output, tuple) else local_output
+            )
+            local_grad_output = grad_output
+            if padded_x.shape[0] != ctx.rows:
+                local_grad_output = torch.cat(
+                    (
+                        grad_output,
+                        grad_output.new_zeros(
+                            (padded_x.shape[0] - ctx.rows, *grad_output.shape[1:])
+                        ),
+                    ),
+                    dim=0,
+                )
+            grad_input = torch.autograd.grad(
+                local_main_output, local_x, local_grad_output, allow_unused=True
+            )[0][: ctx.rows]
+
+        grad_bias = grad_outputs[1] if len(grad_outputs) > 1 else None
+        group = ctx.context.accept(ctx.slot, grad_output, grad_bias)
+        parameter_grads = None
+        if group is not None:
+            parameters = tuple(
+                parameter
+                for parameter in module.parameters()
+                if parameter.requires_grad
+            )
+            with torch.enable_grad():
+                parameter_grads = _ChunkPipeProjection._parameter_grads(
+                    group, module, parameters
+                )
+
+        if parameter_grads is None:
+            parameter_grads = (None,) * len(ctx.parameters)
+        return (None, grad_input, None, *parameter_grads)
+
+
+def _restore_chunkpipe_projection_rows(
+    output: torch.Tensor | tuple[torch.Tensor, ...], rows: int
+) -> torch.Tensor | tuple[torch.Tensor, ...]:
+    if isinstance(output, tuple):
+        return (output[0][:rows], *output[1:])
+    return output[:rows]
+
+
 class TELinear(te.pytorch.Linear):
     """Wrapper for the Transformer-Engine's `Linear` layer.
 
@@ -1746,13 +1991,25 @@ class TELinear(te.pytorch.Linear):
             self.te_quant_params, self.training, is_context_quantized
         )
 
+    def _chunkpipe_raw_forward(self, x: torch.Tensor, is_first_microbatch):
+        quant_context = _get_fp8_autocast_for_quant_params(self.te_quant_params, self.training)
+        with quant_context:
+            return super().forward(x, is_first_microbatch=is_first_microbatch)
+
     def _te_forward(self, x: torch.Tensor) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         """Run TE's linear; inference padding wraps this before any caller-side TP reduction."""
         _is_first_microbatch = _resolve_is_first_microbatch(self)
-        quant_context = _get_fp8_autocast_for_quant_params(self.te_quant_params, self.training)
-
-        with quant_context:
-            out = super().forward(x, is_first_microbatch=_is_first_microbatch)
+        aligned = _align_chunkpipe_projection_input(x, self)
+        projection_input = x if aligned is None else aligned[0]
+        if _can_recompute_chunkpipe_wgrad(self, aligned):
+            parameters = tuple(
+                parameter for parameter in self.parameters() if parameter.requires_grad
+            )
+            out = _ChunkPipeProjection.apply(self, x, _is_first_microbatch, *parameters)
+        else:
+            out = self._chunkpipe_raw_forward(projection_input, _is_first_microbatch)
+            if aligned is not None:
+                out = _restore_chunkpipe_projection_rows(out, aligned[1])
         self.is_first_microbatch = False
         return out
 
@@ -2023,10 +2280,14 @@ class TELayerNormColumnParallelLinear(te.pytorch.LayerNormLinear):
             self.te_quant_params, self.training, is_context_quantized
         )
 
+    def _chunkpipe_raw_forward(self, x: torch.Tensor, is_first_microbatch):
+        quant_context = _get_fp8_autocast_for_quant_params(self.te_quant_params, self.training)
+        with quant_context:
+            return super().forward(x, is_first_microbatch=is_first_microbatch)
+
     def forward(self, x):
         """Forward."""
         _is_first_microbatch = _resolve_is_first_microbatch(self)
-        quant_context = _get_fp8_autocast_for_quant_params(self.te_quant_params, self.training)
 
         # FP32 residual connections pass the FP32 residual stream into this fused module, but
         # TE LayerNormLinear requires its input dtype to match its BF16/FP16 parameters outside
@@ -2035,8 +2296,17 @@ class TELayerNormColumnParallelLinear(te.pytorch.LayerNormLinear):
         if x.dtype != self.layer_norm_weight.dtype:
             x = x.to(self.layer_norm_weight.dtype)
 
-        with quant_context:
-            out = super().forward(x, is_first_microbatch=_is_first_microbatch)
+        aligned = _align_chunkpipe_projection_input(x, self)
+        projection_input = x if aligned is None else aligned[0]
+        if _can_recompute_chunkpipe_wgrad(self, aligned):
+            parameters = tuple(
+                parameter for parameter in self.parameters() if parameter.requires_grad
+            )
+            out = _ChunkPipeProjection.apply(self, x, _is_first_microbatch, *parameters)
+        else:
+            out = self._chunkpipe_raw_forward(projection_input, _is_first_microbatch)
+            if aligned is not None:
+                out = _restore_chunkpipe_projection_rows(out, aligned[1])
 
         self.is_first_microbatch = False
 
@@ -2809,6 +3079,7 @@ class TEDotProductAttention(te.pytorch.DotProductAttention):
         self.kept_packed_seq_params.discard("seq_idx")
         self.kept_packed_seq_params.discard("tokens_per_sample")
         self.kept_packed_seq_params.discard("cp_scatter_cache")
+        self.kept_packed_seq_params.discard("cu_seqlens_cpu")
         # Runtime groups belong to MCore layout conversion and CP binding, not TE's forward API.
         self.kept_packed_seq_params.difference_update({"cp_group", "local_cp_size", "tp_cp_group"})
 

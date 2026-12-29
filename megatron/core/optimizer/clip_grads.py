@@ -62,6 +62,7 @@ def get_grad_norm_fp32(
     grad_stats_parallel_group: Optional[torch.distributed.ProcessGroup] = None,
     *,
     legacy_scalar_grad_norm: bool = False,
+    fp64_grad_norm: bool = False,
 ) -> Union[float, torch.Tensor]:
     """Calculate the p-norm of gradients in FP32 precision.
 
@@ -79,6 +80,7 @@ def get_grad_norm_fp32(
         grad_stats_parallel_group (ProcessGroup, optional): The process group
             used for reducing gradient statistics (e.g., norms and zero counts).
         legacy_scalar_grad_norm: Use the legacy Python scalar root for finite norms.
+        fp64_grad_norm: Sum L2 contributions in double precision across shards.
 
     Returns:
         The total norm as a Python float or a single-element device tensor.
@@ -112,9 +114,16 @@ def get_grad_norm_fp32(
         total_norm = total_norm_cuda[0].item()
 
     else:
-        total_norm = torch.zeros(1, dtype=torch.float, device='cuda')
+        high_precision = fp64_grad_norm and norm_type == 2.0
+        dtype = torch.float64 if high_precision else torch.float32
+        total_norm = torch.zeros(1, dtype=dtype, device='cuda')
         if not grads_for_norm:
             pass
+        elif high_precision:
+            # Avoid rounding each shard before the global reduction. The shard
+            # boundaries can change even when all logical gradients are identical.
+            norms = torch._foreach_norm(grads_for_norm, 2, dtype=dtype)
+            total_norm = torch.stack(norms).square().sum().view(1)
         elif norm_type == 2.0:
             dummy_overflow_buf = torch.zeros(1, dtype=torch.int, device='cuda')
             # Use apex's multi-tensor applier for efficiency reasons.

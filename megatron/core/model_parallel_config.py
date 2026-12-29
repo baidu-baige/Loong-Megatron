@@ -403,14 +403,15 @@ class ModelParallelConfig:
        Defaults to False.
     """
 
-    cross_entropy_fusion_impl: Literal['native', 'te', 'liger'] = 'native'
+    cross_entropy_fusion_impl: Literal['native', 'te', 'liger', 'linear'] = 'native'
     """If 'native', MCore based CE loss fusion is used; if 'te', parallel CE from
        Transformer Engine is used; if 'liger', Liger's vocab-parallel CE is used.
        Liger requires the optional ``liger_kernel.megatron.LigerMegatronCrossEntropy``
        export and always allocates an FP32 logits-sized buffer, so with FP32 logits it
        needs one more such buffer than 'native'. It gives tokens labelled -100 zero loss
        instead of their log-sum-exp (the loss mask removes them either way). Ignored when
-       cross entropy loss fusion is disabled. Defaults to 'native'.
+       cross entropy loss fusion is disabled. 'linear' chunks the GPT output projection and
+       applies MCore vocab-parallel CE to each chunk. Defaults to 'native'.
     """
 
     tp_comm_overlap_disable_qkv: bool = False
@@ -467,6 +468,9 @@ class ModelParallelConfig:
         of tensors during pipeline parallelism communication, because of this extra overhead it
         should only be set if the sequence length varies by microbatch within a global batch.
     """
+
+    reduce_variable_seq_shape_p2p_comm: bool = field(default=False, kw_only=True)
+    """Send a padded SBH payload with an inline length instead of exchanging shapes."""
 
     overlap_p2p_comm: bool = False
     """When True some of the peer to peer communication for pipeline parallelism will overlap with

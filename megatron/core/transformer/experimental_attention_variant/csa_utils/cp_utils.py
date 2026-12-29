@@ -337,8 +337,8 @@ def validate_packed_inputs(packed_seq_params, config, cp_group):
     transitions are a separate integration; reject them instead of accidentally
     using a stale build-time group during forward or recompute.
     """
-    if config.dsa_kernel_backend != "cudnn":
-        raise ValueError("Packed DSv4 attention requires dsa_kernel_backend='cudnn'.")
+    if config.dsa_kernel_backend not in ("cudnn", "none"):
+        raise ValueError("Packed DSv4 attention requires dsa_kernel_backend='cudnn' or 'none'.")
     # Deterministic kernel availability and sparse-indexer loss compatibility are
     # checked by the attention/indexer wrappers. The packed layout contract below
     # applies to both modes.

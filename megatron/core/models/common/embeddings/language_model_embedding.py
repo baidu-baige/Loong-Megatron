@@ -103,7 +103,14 @@ class LanguageModelEmbedding(MegatronModule):
             self.tokentype_embeddings.weight.shared = True
 
     @nvtx_decorator()
-    def forward(self, input_ids: Tensor, position_ids: Tensor, tokentype_ids: int = None) -> Tensor:
+    def forward(
+        self,
+        input_ids: Tensor,
+        position_ids: Tensor,
+        tokentype_ids: int = None,
+        *,
+        defer_dropout: bool = False,
+    ) -> Tensor:
         """Forward pass of the embedding module.
 
         Args:
@@ -111,6 +118,7 @@ class LanguageModelEmbedding(MegatronModule):
             position_ids (Tensor): The position id's used to calculate position embeddings
             tokentype_ids (int): The token type ids. Used when args.bert_binary_head is
                 set to True. Defaults to None
+            defer_dropout (bool): Let the batch owner apply embedding dropout after routing.
 
         Returns:
             Tensor: The output embeddings
@@ -153,9 +161,12 @@ class LanguageModelEmbedding(MegatronModule):
             # Has a small runtime cost (~0.5%).
             if self.config.clone_scatter_output_in_embedding and self.scatter_to_sequence_parallel:
                 embeddings = embeddings.clone()
-            with tensor_parallel.get_cuda_rng_tracker().fork():
-                embeddings = self.embedding_dropout(embeddings)
-        else:
-            embeddings = self.embedding_dropout(embeddings)
 
-        return embeddings
+        return embeddings if defer_dropout else self.apply_embedding_dropout(embeddings)
+
+    def apply_embedding_dropout(self, embeddings: Tensor) -> Tensor:
+        """Apply dropout with the same RNG stream for local and routed embeddings."""
+        if self.config.sequence_parallel:
+            with tensor_parallel.get_cuda_rng_tracker().fork():
+                return self.embedding_dropout(embeddings)
+        return self.embedding_dropout(embeddings)

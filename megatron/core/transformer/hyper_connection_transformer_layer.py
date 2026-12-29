@@ -57,6 +57,7 @@ class HyperConnectionTransformerLayer(
         pg_collection: Optional[ProcessGroupCollection] = None,
         vp_stage: Optional[int] = None,
         name: Optional[str] = None,
+        is_mtp_layer: bool = False,
     ) -> None:
         super().__init__(
             config=config,
@@ -66,6 +67,7 @@ class HyperConnectionTransformerLayer(
             pg_collection=pg_collection,
             vp_stage=vp_stage,
             name=name,
+            is_mtp_layer=is_mtp_layer,
         )
 
         if submodules.cross_attention_hyper_connection is not IdentityOp:
