@@ -199,12 +199,13 @@ class DistributedDataParallel(_BaseDataParallel):
         # into buckets for model chunks after the first in the interleaved schedule).
         self.bucket_size = self.ddp_config.bucket_size
         self.force_all_reduce = False
-        if isinstance(self.pp_group, list):
-            pp_rank = self.pp_group[0].rank()
-        else:
-            pp_rank = self.pp_group.rank()
-        if disable_bucketing or pp_rank > 0:
-            self.bucket_size = None
+        if not self.ddp_config.force_turn_on_bucketing:
+            if isinstance(self.pp_group, list):
+                pp_rank = self.pp_group[0].rank()
+            else:
+                pp_rank = self.pp_group.rank()
+            if disable_bucketing or pp_rank > 0:
+                self.bucket_size = None
 
         self.param_to_bucket_group = {}
 
@@ -404,14 +405,14 @@ class DistributedDataParallel(_BaseDataParallel):
         # bucket group.
         self.bucket_groups = partition_buckets(
             self.buffers,
-            force_single_bucket_group=disable_bucketing,
+            force_single_bucket_group=disable_bucketing and not self.ddp_config.force_turn_on_bucketing,
             reduce_scatter_with_fp32_accumulation=(
                 self.ddp_config.reduce_scatter_with_fp32_accumulation
             ),
         )
         self.expert_parallel_bucket_groups = partition_buckets(
             self.expert_parallel_buffers,
-            force_single_bucket_group=disable_bucketing,
+            force_single_bucket_group=disable_bucketing and not self.ddp_config.force_turn_on_bucketing,
             reduce_scatter_with_fp32_accumulation=(
                 self.ddp_config.reduce_scatter_with_fp32_accumulation
             ),

@@ -36,6 +36,7 @@ except ImportError:
         HAVE_APEX_OR_TE = False
 
 from megatron.core.optimizer.cpu_offloading import HybridDeviceOptimizer
+from megatron.core.optimizer.cpu_offloading.hybrid_optimizer import FP8CPUOffloadProxy
 
 from .. import tensor_parallel
 from ..config_logger import has_config_logger_enabled, log_config_to_disk
@@ -58,6 +59,7 @@ from ..fp4_utils import is_grouped_nvfp4tensor, is_nvfp4tensor, quantize_nvfp4_p
 from ..fp8_utils import (
     dequantize_fp8_tensor,
     get_grouped_quantized_members,
+    is_blockwise_float8tensor,
     is_float8tensor,
     is_grouped_tensor_with_quantized_storage,
     quantize_param_shard,
@@ -73,6 +75,7 @@ from .optimizer import (
     copy_optimizer_param_metadata,
     find_saved_param_group,
     get_param_group_identifier_tuple,
+    load_optimizer_parameter_state,
 )
 from .optimizer_config import OptimizerConfig
 from .param_layout import FullParamLayout, PerBufferParamLayout, pad_bucket_end, pad_param_start
@@ -553,11 +556,40 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
                 gbuf_range = gbuf_ranges[gbuf_index][dtype][bucket_index]
                 param_range = gbuf_range["param_map"][model_param]["param"]
 
+                use_fp8_proxy = (
+                    config.optimizer_cpu_offload
+                    and is_blockwise_float8tensor(model_param)
+                    and config.supports_blockwise_fp8_cpu_offload()
+                )
+                if config.optimizer_cpu_offload and (
+                    is_nvfp4tensor(model_param)
+                    or (
+                        cls._is_distopt_quantized_param(model_param)
+                        and config.fp8_recipe != "delayed"
+                        and not use_fp8_proxy
+                    )
+                ):
+                    raise ValueError(
+                        "Non-delayed quantized parameter offload requires standalone blockwise FP8 "
+                        "weights and fully offloaded distributed AdamW with FP32 masters."
+                    )
+
                 # fp16, bf16 params.
                 if model_param.type() in ['torch.cuda.HalfTensor', 'torch.cuda.BFloat16Tensor']:
 
                     # Generate sharded model param.
-                    if (
+                    if use_fp8_proxy:
+                        shard_model_param = torch.empty(
+                            0, device=model_param.device, dtype=model_param.dtype
+                        )
+                        shard_model_param.fp8_cpu_offload = FP8CPUOffloadProxy(
+                            model_param, param_range.start, param_range.end
+                        )
+                        tensor_parallel.copy_tensor_model_parallel_attributes(
+                            shard_model_param, model_param
+                        )
+                        copy_optimizer_param_metadata(shard_model_param, model_param)
+                    elif (
                         cls._is_distopt_quantized_param(model_param)
                         and config.fp8_recipe != "delayed"
                     ) or is_nvfp4tensor(model_param):
@@ -587,10 +619,17 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
                         if is_nvfp4tensor(model_param) or cls._is_distopt_quantized_param(
                             model_param
                         ):
-                            if hasattr(model_param, 'get_high_precision_init_val'):
+                            get_high_precision_init_val = getattr(
+                                model_param, 'get_high_precision_init_val', None
+                            )
+                            high_precision_init = (
+                                get_high_precision_init_val()
+                                if get_high_precision_init_val is not None
+                                else None
+                            )
+                            if high_precision_init is not None:
                                 shard_main_param = (
-                                    model_param.get_high_precision_init_val()
-                                    .view(-1)[param_range.start : param_range.end]
+                                    high_precision_init.view(-1)[param_range.start : param_range.end]
                                     .clone()
                                     .to(model_param.device)
                                     .float()
@@ -981,14 +1020,91 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
         )
 
         if isinstance(self.optimizer, HybridDeviceOptimizer):
+            param_groups = [g["orig_group"] for g in self.opt_group_ranges]
+            dp_zero_layout = None
+            if (
+                self.optimizer.contiguous_state
+                and self.optimizer.offload_fraction == 1.0
+                and self.optimizer.param_update_in_fp32
+            ):
+                dp_zero_layout = self._get_dp_zero_state_layout(param_groups)
             self.optimizer = HybridDeviceOptimizer(
-                params=[g["orig_group"] for g in self.opt_group_ranges], **self.optimizer.defaults
+                params=param_groups, dp_zero_layout=dp_zero_layout, **self.optimizer.defaults
             )
         else:
             self.optimizer.param_groups = [g["orig_group"] for g in self.opt_group_ranges]
             self.optimizer.load_state_dict(self.optimizer.state_dict())
 
         self._embedding_min_norm_states = self._build_embedding_min_norm_states()
+
+    def _get_dp_zero_state_layout(self, param_groups):
+        """Map fully offloaded FP32 Adam state to DP1's coalesced bucket offsets."""
+        if (
+            self.data_parallel_group.size() != 1
+            or self.config.optimizer != "adam"
+            or self.config.exp_avg_dtype != torch.float32
+            or self.config.exp_avg_sq_dtype != torch.float32
+        ):
+            return None
+        lengths, slices = [], {}
+        offset = 0
+        for buffer, ranges in zip(self.buffers, self.gbuf_ranges, strict=True):
+            lengths.append(buffer.numel_unpadded)
+            assert len(ranges) == 1
+            for bucket, ranges_per_bucket in zip(buffer.buckets, next(iter(ranges.values())), strict=True):
+                for model_param, param_ranges in ranges_per_bucket["param_map"].items():
+                    idx, order = self.model_param_group_index_map[model_param]
+                    shard = param_groups[idx]["params"][order]
+                    local = param_ranges["gbuf_local"]
+                    assert 0 <= local.start <= local.end <= bucket.numel_unpadded
+                    fp8_proxy = getattr(shard, "fp8_cpu_offload", None)
+                    shard_numel = shard.numel() if fp8_proxy is None else fp8_proxy.end - fp8_proxy.start
+                    assert local.end - local.start == shard_numel
+                    slices[shard] = slice(offset + local.start, offset + local.end)
+                offset += bucket.numel_unpadded
+        if set(slices) != {p for group in param_groups for p in group["params"]}:
+            return None
+        return lengths, slices
+
+    def _get_dp_zero_state_arena_views(self):
+        if not isinstance(self.optimizer, HybridDeviceOptimizer):
+            return None
+        arenas = self.optimizer.get_dp_zero_state_arenas()
+        if arenas is None:
+            return None
+        state = {"buckets_coalesced": True}
+        offset = 0
+        for idx, (buffer, ranges) in enumerate(zip(self.buffers, self.gbuf_ranges, strict=True)):
+            end = offset + buffer.numel_unpadded
+            state[idx] = {next(iter(ranges)): {
+                "param": arenas["master_param"][offset:end],
+                "exp_avg": arenas["exp_avg"][offset:end],
+                "exp_avg_sq": arenas["exp_avg_sq"][offset:end],
+                "numel_unpadded": buffer.numel_unpadded,
+            }}
+            offset = end
+        return state
+
+    @torch.no_grad()
+    def _load_dp_zero_state_arena_views(self, state_dict):
+        destination = self._get_dp_zero_state_arena_views()
+        if destination is None:
+            return False
+        copies = []
+        for idx, ranges in enumerate(self.gbuf_ranges):
+            dtype = next(iter(ranges))
+            target = destination[idx][dtype]
+            source = state_dict.get(idx, {}).get(dtype, {})
+            if source.get("numel_unpadded") != target["numel_unpadded"]:
+                return False
+            for key in ("param", "exp_avg", "exp_avg_sq"):
+                tensor = source.get(key)
+                if not isinstance(tensor, torch.Tensor) or tensor.shape != target[key].shape:
+                    return False
+                copies.append((target[key], tensor))
+        for target, source in copies:
+            target.copy_(source)
+        return True
 
     def _get_model_param_range_map(self, param: torch.nn.Parameter):
         """
@@ -1305,7 +1421,9 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
                             # Allocate dummy tensors.
                             numel = len(param_range_map["gbuf_world"])
                             init_shard = lambda dtype=torch.float32: torch.empty(
-                                (numel,), dtype=dtype, device=torch.cuda.current_device()
+                                (numel,),
+                                dtype=dtype,
+                                device=self.config.optimizer_state_placeholder_device,
                             )
 
                             # For precision_aware_optimizer, the empty tensors should also be
@@ -1592,6 +1710,8 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
         use_gloo_comm: bool = True,
         empty_data: bool = False,
         return_on_all_ranks: bool = False,
+        *,
+        allow_arena_views: bool = False,
     ):
         """Get parameter state (i.e., parameter & optimizer tensors).
 
@@ -1614,11 +1734,18 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
                 Has effect only for non-FSDP case. Returning the whole state dict on all ranks
                 allows to utilize parallel saving and loading when used for sharded state dict
                 creation.
+            allow_arena_views (bool, optional): Permit live CPU arena views for synchronous
+                legacy serialization. The default returns detached storage for checkpoint staging.
 
         Returns:
             dict or None: optimizer state dict on DP rank 0, or all ranks if return_on_all_ranks.
                 Returns None on non-zero DP ranks when return_on_all_ranks=False.
         """
+        if allow_arena_views and use_gloo_comm and not empty_data:
+            arena_views = self._get_dp_zero_state_arena_views()
+            if arena_views is not None:
+                return arena_views
+
         # Data parallelism variables.
         if use_gloo_comm:
             data_parallel_group = self.data_parallel_group_gloo
@@ -1745,7 +1872,7 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
             filename (str): path to save parameter state to.
         """
 
-        state_dict = self.get_parameter_state_dp_zero()
+        state_dict = self.get_parameter_state_dp_zero(allow_arena_views=True)
         if self.data_parallel_group.rank() == 0:
             torch.save(state_dict, filename)
 
@@ -1782,6 +1909,12 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
             num_experts = self.model_chunks[0].config.num_moe_experts if self.model_chunks else None
             name_to_param = handle_experts_in_state_dict(name_to_param, num_experts)
             self.param_to_name = {param: name for name, param in name_to_param.items()}
+            if self.ddp_config.use_megatron_fsdp:
+                for model_chunk in self.model_chunks:
+                    for _, optimizer_param in model_chunk.param_and_grad_buffer.optimizer_named_parameters:
+                        name = self.param_to_name.get(optimizer_param.orig_param)
+                        if name is not None:
+                            self.param_to_name.setdefault(optimizer_param, name)
         assert (
             param in self.param_to_name
         ), f"Parameter {param} not found in param_to_name mapping. "
@@ -2639,9 +2772,10 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
                             # Copy states into contiguous shard.
                             gbuf_local_start = param_range_map["gbuf_local"].start
                             gbuf_local_end = param_range_map["gbuf_local"].end
-                            tensor_to_copy_into.data.copy_(
-                                recv_tensor[gbuf_local_start:gbuf_local_end]
-                            )
+                            if not (key == "param" and hasattr(main_param, "fp8_cpu_offload")):
+                                tensor_to_copy_into.data.copy_(
+                                    recv_tensor[gbuf_local_start:gbuf_local_end]
+                                )
                             if key == "param" and isinstance(self.optimizer, HybridDeviceOptimizer):
                                 # Legacy conversion also needs the FP32 owner copy;
                                 # the model/main parameter alone can be lower precision.
@@ -2681,6 +2815,9 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
         if data_parallel_rank == 0:
             # Do nothing if "--fp8-param-gather" is not used.
             self.split_state_dict_if_needed(state_dict)
+
+        if data_parallel_world_size == 1 and self._load_dp_zero_state_arena_views(state_dict):
+            return
 
         # Scatter tensors to all DP ranks.
         for gbuf_idx, gbuf_range_maps in enumerate(self.gbuf_ranges):
@@ -2953,7 +3090,9 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
             return
         state_dict = None
         if self.data_parallel_group.rank() == 0:
-            state_dict = torch.load(filename)
+            state_dict = load_optimizer_parameter_state(
+                filename, use_mmap=self.config.optimizer_cpu_offload_contiguous_state
+            )
 
         self.load_parameter_state_from_dp_zero(
             state_dict, update_legacy_format=update_legacy_format
@@ -3057,6 +3196,11 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
                     fp8_param_to_idx_map[param] = idx
                     idx += 1
 
+        use_cpu_masters = (
+            isinstance(self.optimizer, HybridDeviceOptimizer)
+            and self.config.supports_blockwise_fp8_cpu_offload()
+        )
+
         def get_shard_fp32_from_fp8(shard_main_groups, model_groups):
             """
             Traverse the param groups and collect the fp8 params, their corresponding main params
@@ -3066,6 +3210,8 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
             for shard_main_group, model_group in zip(shard_main_groups, model_groups):
                 for shard_main_param, model_param in zip(shard_main_group, model_group):
                     if self._is_fp8_param_for_param_gather(model_param):
+                        if use_cpu_masters:
+                            shard_main_param = self.optimizer.param_to_inner_param[shard_main_param]
                         param_range_map = self._get_model_param_range_map(model_param)
                         param_range = param_range_map["param"]
                         assert param_range.size == shard_main_param.nelement()
@@ -3073,7 +3219,10 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
                         shard_fp32_from_fp8[idx] = shard_main_param
                         shard_offsets_in_fp8[idx] = param_range.start
 
-        get_shard_fp32_from_fp8(self.shard_fp32_from_float16_groups, self.model_float16_groups)
+        shard_groups = (
+            self.shard_float16_groups if use_cpu_masters else self.shard_fp32_from_float16_groups
+        )
+        get_shard_fp32_from_fp8(shard_groups, self.model_float16_groups)
         get_shard_fp32_from_fp8(self.shard_fp32_groups, self.model_fp32_groups)
 
         return fp8_params, shard_fp32_from_fp8, shard_offsets_in_fp8
@@ -3191,7 +3340,9 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
 
                     param_range_map = self._get_model_param_range_map(model_param)
                     param_range = param_range_map["param"]
-                    assert param_range.size == shard_main_param.nelement()
+                    proxy = getattr(shard_main_param, "fp8_cpu_offload", None)
+                    shard_size = proxy.end - proxy.start if proxy else shard_main_param.nelement()
+                    assert param_range.size == shard_size
 
                     model_grad = model_param.main_grad
                     shard_model_grad = model_grad.view(-1)[param_range.start : param_range.end]
@@ -3234,6 +3385,8 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
         # When using precision-aware optimizer, main params are held by self.optimizer. It will also
         # do the work of copying data from main params to model params.
         if self.config.use_precision_aware_optimizer_no_fp8_or_ds_fp8:
+            if self.ddp_config.fp8_param_gather and self.config.supports_blockwise_fp8_cpu_offload():
+                self._quantize_blockwise_cpu_masters()
             return
 
         if self.ddp_config.fp8_param_gather:
@@ -3302,6 +3455,31 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
         # Copy shard groups to model groups.
         copy_group_params(self.shard_fp32_from_float16_groups, self.model_float16_groups)
         copy_group_params(self.shard_fp32_groups, self.model_fp32_groups)
+
+    def _quantize_blockwise_cpu_masters(self):
+        params, masters, offsets = self._get_fp8_params_and_shard_fp32_from_fp8()
+        # The full ordered FP8 parameter list is identical across the DP group.
+        # Derive batch boundaries from full parameter sizes, even for unowned shards.
+        start = 0
+        batch_bytes = 0
+        budget = 512 * 2**20
+        for index, param in enumerate(params):
+            size = param.numel() * 4
+            if index > start and batch_bytes + size > budget:
+                self._quantize_blockwise_cpu_master_batch(
+                    params[start:index], masters[start:index], offsets[start:index]
+                )
+                start, batch_bytes = index, 0
+            batch_bytes += size
+        if start < len(params):
+            self._quantize_blockwise_cpu_master_batch(params[start:], masters[start:], offsets[start:])
+
+    def _quantize_blockwise_cpu_master_batch(self, params, masters, offsets):
+        device_masters = [
+            master.to(param.device, non_blocking=True) if master is not None else None
+            for param, master in zip(params, masters)
+        ]
+        quantize_param_shard(params, device_masters, offsets, self.data_parallel_group)
 
     @torch.no_grad()
     def prepare_model_params_for_param_sync(self) -> None:
@@ -3557,7 +3735,8 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
         the model params. This copy does not make use of the grad buffer as
         an intermediary.
         """
-        if isinstance(self.optimizer, HybridDeviceOptimizer):
+        hybrid_optimizer = isinstance(self.optimizer, HybridDeviceOptimizer)
+        if hybrid_optimizer and self.ddp_config.use_megatron_fsdp:
             self.optimizer.update_fp32_param_by_new_param()
             return
 
@@ -3568,7 +3747,16 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
 
         # When using precision-aware optimizer, main params are held by self.optimizer. It will also
         # do the work of copying data from main params to model params.
-        if self.config.use_precision_aware_optimizer_no_fp8_or_ds_fp8:
+        precision_aware = self.config.use_precision_aware_optimizer_no_fp8_or_ds_fp8
+        if precision_aware and not hybrid_optimizer:
+            return
+
+        if (
+            precision_aware
+            and state_dict is None
+            and not self.config.supports_blockwise_fp8_cpu_offload()
+        ):
+            self.optimizer.update_fp32_param_by_new_param()
             return
 
         if state_dict is not None:
@@ -3587,6 +3775,8 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
 
                     param_range_map = self._get_model_param_range_map(model_param)
                     param_range = param_range_map["param"]
+                    if hybrid_optimizer and precision_aware:
+                        shard_main_param = self.optimizer.param_to_inner_param[shard_main_param]
                     assert param_range.size == shard_main_param.nelement()
 
                     if state_dict is not None:
@@ -3601,6 +3791,10 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
                         shard_model_param = dequantized_model_param.view(-1)[
                             param_range.start : param_range.end
                         ]
+                    elif is_nvfp4tensor(model_param):
+                        shard_model_param = model_param.float().view(-1)[
+                            param_range.start : param_range.end
+                        ]
                     else:
                         shard_model_param = model_param.view(-1)[
                             param_range.start : param_range.end
@@ -3608,8 +3802,13 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
                     shard_main_param.data.copy_(shard_model_param)
 
         # Copy model groups to shard groups.
-        copy_group_params(self.model_float16_groups, self.shard_fp32_from_float16_groups)
+        shard_main_groups = (
+            self.shard_float16_groups if precision_aware else self.shard_fp32_from_float16_groups
+        )
+        copy_group_params(self.model_float16_groups, shard_main_groups)
         copy_group_params(self.model_fp32_groups, self.shard_fp32_groups)
+        if hybrid_optimizer and not precision_aware:
+            self.optimizer.update_fp32_param_by_new_param()
 
     def start_param_sync_for_bucket_group_subset(self) -> None:
         """Trigger ``start_param_sync`` on DistOpt-managed bucket groups only.
