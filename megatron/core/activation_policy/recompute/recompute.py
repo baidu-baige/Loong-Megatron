@@ -34,6 +34,7 @@ def checkpointed_forward(
     cp_layout_state: Optional[ContextParallelLayoutState] = None,
     packed_sequence_cp_metadata: object | None = None,
     input_ids: Optional[Tensor] = None,
+    extra_layer_kwargs: Optional[dict] = None,
 ) -> Union[Tensor, Tuple[Tensor, Tensor]]:
     """Forward method with activation checkpointing.
 
@@ -48,6 +49,7 @@ def checkpointed_forward(
         packed_sequence_cp_metadata (optional): Packed-sequence CP metadata for Mamba layers.
         input_ids (Tensor, optional): Boundary-layout token IDs for hash-routed MoE
             and custom layers.
+        extra_layer_kwargs (dict, optional): Additional keywords for the layer specification.
 
     Returns:
         If extract_layer_indices is empty: hidden_states tensor
@@ -56,6 +58,9 @@ def checkpointed_forward(
     if extract_layer_indices is None:
         extract_layer_indices = set()
     intermediate_hidden_states: List[Tensor] = []
+    extra_layer_kwargs = extra_layer_kwargs or {}
+    tensor_kwargs = {key: value for key, value in extra_layer_kwargs.items() if isinstance(value, Tensor)}
+    static_kwargs = {key: value for key, value in extra_layer_kwargs.items() if key not in tensor_kwargs}
 
     dsa_index_share_carrier = None
     dsa_index_share_carrier_scope = None
@@ -85,8 +90,9 @@ def checkpointed_forward(
             context_mask,
             rotary_pos_emb_local,
             rotary_pos_emb_global,
-            padding_mask=None,
-            input_ids=None,
+            padding_mask,
+            input_ids,
+            *extra_values,
         ):
             rotary_pos_emb = (
                 (rotary_pos_emb_local, rotary_pos_emb_global)
@@ -139,6 +145,8 @@ def checkpointed_forward(
                     inference_context=None,
                     packed_seq_params=layer_packed_seq_params,
                     padding_mask=layer_padding_mask,
+                    **static_kwargs,
+                    **dict(zip(tensor_kwargs, extra_values, strict=True)),
                 )
                 inner_layer = getattr(layer, "inner_layer", layer)
                 router = getattr(getattr(inner_layer, "mlp", None), "router", None)
@@ -236,6 +244,7 @@ def checkpointed_forward(
             *rotary_pos_emb,
             padding_mask,
             input_ids,
+            *tensor_kwargs.values(),
         )
         if use_checkpoint:
             hidden_states, context = precision_aware_checkpoint(
@@ -257,16 +266,19 @@ def checkpointed_forward(
             if (start + layer_offset) in extract_layer_indices:
                 intermediate_hidden_states.append(hidden_states)
 
+    recompute_num_layers = self.config.get_recompute_num_layers(
+        getattr(self.pg_collection, 'pp', None)
+    )
     if self.config.recompute_method == 'uniform':
         # Uniformly divide the total number of layers and checkpoint
         # the input activation of each divided chunk.
         layer_idx = 0
         while layer_idx < self.num_layers_per_pipeline_rank:
             chunk_end = min(
-                layer_idx + self.config.recompute_num_layers, self.num_layers_per_pipeline_rank
+                layer_idx + recompute_num_layers, self.num_layers_per_pipeline_rank
             )
             chunk_runner(layer_idx, chunk_end, True)
-            layer_idx += self.config.recompute_num_layers
+            layer_idx += recompute_num_layers
     elif self.config.recompute_method == 'block':
         # Checkpoint the input activation of only a set number of individual
         # layers and skip the rest. Need at least one input tensor with
@@ -279,7 +291,7 @@ def checkpointed_forward(
                 recompute_skip_num_layers += 1
             use_checkpoint = (
                 layer_idx >= recompute_skip_num_layers
-                and layer_idx < self.config.recompute_num_layers + recompute_skip_num_layers
+                and layer_idx < recompute_num_layers + recompute_skip_num_layers
             )
             chunk_runner(layer_idx, layer_idx + 1, use_checkpoint)
     else:

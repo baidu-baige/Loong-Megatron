@@ -2311,6 +2311,7 @@ def _add_network_size_args(parser):
         "tp_comm_overlap_disable_fc1",
         "pipeline_dtype",
         "variable_seq_lengths",
+        "custom_pipeline_recompute_layers",
         "batch_p2p_comm",
         "batch_p2p_sync",
         "deallocate_pipeline_outputs",
@@ -2393,6 +2394,11 @@ def _add_network_size_args(parser):
         action=argparse.BooleanOptionalAction,
         default=None,
         help="Exchange pipeline tensor shapes for batches with variable sequence lengths.",
+    )
+    group.add_argument(
+        '--custom-pipeline-recompute-layers',
+        type=lambda value: [int(count) for count in value.split(',')],
+        help="Comma-separated full-recompute layer counts, one per physical pipeline rank.",
     )
     group.add_argument('--encoder-num-layers', type=int, default=None,
                        help='Number of encoder transformer layers.')

@@ -516,7 +516,11 @@ class _TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageA
         if self.config.recompute_granularity == 'selective':
             assert self.config.recompute_modules is not None
             if "layernorm" in self.config.recompute_modules:
-                if not isinstance(self.input_layernorm, IdentityOp):
+                if (
+                    "pre_mlp" not in self.config.recompute_modules
+                    and "a2a_overlap_attn" not in self.config.recompute_modules
+                    and not isinstance(self.input_layernorm, IdentityOp)
+                ):
                     self.recompute_input_layernorm = True
                     if self.config.fp8 or self.config.fp4:
                         self.self_attention.set_for_recompute_input_layernorm()
@@ -1188,6 +1192,21 @@ class _TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageA
 
         return hidden_states, context
 
+    def _checkpoint_attention(self, hidden_states, *args, **kwargs):
+        # Pass keyword tensor inputs positionally to the checkpoint autograd node.
+        # In particular, cross-attention context can carry gradients.
+        arg_count = len(args)
+        keys = tuple(kwargs)
+
+        def run_attention(hidden_states, *inputs):
+            return self._forward_attention(
+                hidden_states, *inputs[:arg_count], **dict(zip(keys, inputs[arg_count:]))
+            )
+
+        return precision_aware_checkpoint(
+            run_attention, self.config, self.tp_group, hidden_states, *args, *kwargs.values()
+        )
+
     @copy_signature(_forward_attention)
     def forward(self, hidden_states: Tensor, /, *args, **kwargs):
         """
@@ -1199,7 +1218,14 @@ class _TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageA
         with _otel_managed_span(
             'layer', 'megatron.layer.forward', **{'megatron.layer_number': self.layer_number}
         ):
-            hidden_states, context = self._forward_attention(hidden_states, *args, **kwargs)
+            if (
+                self.training
+                and self.config.recompute_granularity == "selective"
+                and "pre_mlp" in self.config.recompute_modules
+            ):
+                hidden_states, context = self._checkpoint_attention(hidden_states, *args, **kwargs)
+            else:
+                hidden_states, context = self._forward_attention(hidden_states, *args, **kwargs)
             with _otel_managed_span('layer', 'megatron.layer.mlp'):
                 residual_stream_recompute_context = kwargs.get(
                     "residual_stream_recompute_context", None

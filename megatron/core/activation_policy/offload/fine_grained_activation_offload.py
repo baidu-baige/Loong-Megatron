@@ -1628,22 +1628,43 @@ def fine_grained_offloading_group_start(tensor, name=None):
 class FineGrainedActivationOffloadingInterface:
     """Interface for fine-grained activation offloading."""
 
-    def __init__(self, offload: bool, tensor: torch.Tensor, name: str):
+    def __init__(self, offload: bool, tensor: torch.Tensor, name: str, *, only_input: bool = False):
         self.offload = offload
         self.tensor = tensor
         self.name = name
+        self.only_input = only_input
 
     def __enter__(self):
         """Enter context manager to enable activation offloading hooks."""
         if self.offload:
             self.tensor = fine_grained_offloading_group_start(self.tensor, self.name)
-            PipelineOffloadManager.get_instance().__enter__()
+            manager = PipelineOffloadManager.get_instance()
+            if self.only_input:
+                chunk = manager.cur_forward_chunk()
+                if chunk is not None and chunk.do_offload:
+                    storage = self.tensor.untyped_storage()
+                    device = self.tensor.device
+
+                    def save_input(tensor):
+                        if tensor.device == device and tensor.untyped_storage() == storage:
+                            return chunk.tensor_push(tensor)
+                        return tensor.detach()
+
+                    self._input_hooks = saved_tensors_hooks(save_input, manager.on_get_saved_tensor)
+                    self._input_hooks.__enter__()
+            else:
+                manager.__enter__()
         return self.tensor
 
     def __exit__(self, *args: Any):
         """Exit context manager to disable activation offloading hooks."""
         if self.offload:
-            PipelineOffloadManager.get_instance().__exit__()
+            if self.only_input:
+                if hasattr(self, "_input_hooks"):
+                    self._input_hooks.__exit__(*args)
+                    del self._input_hooks
+            else:
+                PipelineOffloadManager.get_instance().__exit__()
 
     @staticmethod
     def init_chunk_handler(

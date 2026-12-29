@@ -1614,6 +1614,7 @@ class MultiTokenPredictionLayer(MegatronModule):
             self.config, vp_stage, pp_rank=pg_collection.pp.rank()
         )
         self.vp_stage = vp_stage
+        self.pp_group = pg_collection.pp
         self.cp_group = pg_collection.cp
         self.tp_group = pg_collection.tp if pg_collection is not None else None
         self.mhc_enabled = self.config.enable_mhc_connections
@@ -2302,7 +2303,7 @@ class MultiTokenPredictionLayer(MegatronModule):
             # the input activation of each divided chunk.
             # A method to further reduce memory usage reducing checkpoints.
             assert (
-                self.config.recompute_num_layers == 1
+                self.config.get_recompute_num_layers(self.pp_group) == 1
             ), "recompute_num_layers must be 1 for MTP recompute"
             with outer_quantization_context:
                 outputs = checkpoint_handler()
